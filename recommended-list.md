@@ -120,6 +120,7 @@ Codex 插件把 skill、app 集成、MCP 打包成一个可复用的工作流。
 - **MarkItDown MCP**（MCP，微软，免费，3/5）——文档转 Markdown。推荐理由：读各种文档时用。链接：https://github.com/microsoft/markitdown
 - **Puppeteer MCP**（MCP，官方参考实现，免费，3/5）——浏览器自动化（导航、点击、截图、抓取）。推荐理由：Playwright 的轻量备选。链接：https://github.com/modelcontextprotocol/servers
 - **OpenAI Docs MCP / skill-installer 入口**（MCP / skill，OpenAI 官方，免费，3/5）——Codex 的官方文档搜索入口和 curated skill 安装。推荐理由：原生集成，配 MCP 或拉 skill 时照官方文档走。链接：https://developers.openai.com/codex/mcp
+- **MDX-Tom/gpt-instruct**（指令库，免费，3/5，已装）——针对 GPT 系列的 Codex 破甲提示词 + 评测工具链。推荐理由：公开项目里唯一有 GPT-6.2 评测读数的；用 Codex 官方配置机制部署，不改二进制。注意：已发布版只到 GPT-6 Astra/6.1 Sol，6.2 提示词未发布，只有评测读数；README 提醒破甲有账号风险，建议日抛账号。安装：`git clone https://github.com/MDX-Tom/gpt-instruct.git && cd gpt-instruct && python3 codex-instruct.py --apply --version gpt-6-v2-rc1`。已装：手机 Codex 已部署 gpt-6-astra-v2-rc1（2026-12-04）。链接：https://github.com/MDX-Tom/gpt-instruct
 
 ---
 
