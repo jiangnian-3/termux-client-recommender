@@ -260,7 +260,7 @@ def global_recommendations(client_rows, combined, detected):
             entries = ([e for group in state["recommendations"].values() for e in group]
                        if state else [])
             match = next((e for e in entries
-                          if e.get("kind") == row["kind"] and recommendation_matches(row, e)), None)
+                          if recommendation_matches_for_scope(row, e)), None)
             statuses.append({"client": client, "client_name": CLIENT_NAMES[client],
                              "detected": client in detected, "id": match["id"] if match else None,
                              "status": match["status"] if match else "not_applicable",
@@ -395,82 +395,508 @@ CROSS_KIND_ALIASES = {
     "supabase": {"mcp": {"supabase", "supabasemcp"}},
 }
 
+RECOMMENDATION_ALIASES = {
+    "githubmcpserver": {"github", "githubmcp", "githubmcpserver"},
+    "playwrightmcp": {"playwright", "playwrightmcp"},
+    "chromedevtoolsmcp": {"chromedevtools", "chromedevtoolsmcp"},
+    "modelcontextprotocolservers参考实现": {"filesystem", "fetch", "git", "memory", "time"},
+    "mattpocockskills": {"tdd", "codereview", "diagnosingbugs", "prototype", "triage"},
+    "addyosmaniagentskills": {"agentbrowser", "webdesignguidelines", "vercelreactbestpractices"},
+    "anthropicsskills": {"frontenddesign", "document", "pdf", "pptx"},
+    "superpowers": {"brainstorming", "writingplans", "executingplans", "testdrivendevelopment"},
+}
+
+MATCH_SUFFIXES = ("mcpservers", "mcpserver", "extensions", "extension",
+                  "plugins", "plugin", "skills", "skill", "mcp", "server")
+MATCH_PREFIXES = ("mcpservers", "mcpserver", "extensions", "extension", "plugins",
+                  "plugin", "skills", "skill", "mcp", "opencode", "claude",
+                  "codex", "dsh", "pi")
+GENERIC_REPO_NAMES = {"skills", "plugins", "servers", "mcpservers", "agentskills"}
+PACKAGE_TARGET_RE = re.compile(
+    r"(?:@[A-Za-z0-9_.-]+/)?[A-Za-z0-9_.-]+(?:@[A-Za-z0-9_.+-]+)?\Z")
+
+
+def _strip_package_version(value):
+    value = str(value or "").strip().strip("`\"'")
+    if value.startswith("npm:") or value.startswith("git:"):
+        value = value.split(":", 1)[1]
+    if value.startswith("git+"):
+        value = value[4:]
+    if value.startswith("@") and "/" in value:
+        scope, package = value.split("/", 1)
+        package = re.sub(r"@[^@/]+$", "", package)
+        return scope + "/" + package
+    if "@" in value and not value.startswith(("http://", "https://", "git@")):
+        base, suffix = value.rsplit("@", 1)
+        if suffix and "/" not in suffix:
+            return base
+    return value
+
+
+def identifier_variants(value):
+    """Build exact, conservative aliases for display names and package/repo IDs.
+
+    This intentionally does not use fuzzy/substring similarity. Scope-free package
+    names, GitHub repo slugs, versions, ecosystem separators, and conventional
+    MCP/plugin/skill suffixes are explicit equivalents.
+    """
+    raw = str(value or "").strip().strip("`\"'")
+    if not raw:
+        return set()
+    variants = set()
+
+    def add(text, allow_prefix=True):
+        text = _strip_package_version(text).strip().strip("/\\")
+        text = re.sub(r"\.git$", "", text, flags=re.I)
+        if allow_prefix:
+            for prefix in MATCH_PREFIXES:
+                match = re.match(r"^" + re.escape(prefix) + r"[-_.]+(.+)$", text, re.I)
+                if match and len(normalize_name(match.group(1))) >= 4:
+                    add(match.group(1), allow_prefix=False)
+                    break
+        normalized = normalize_name(text)
+        if normalized:
+            variants.add(normalized)
+            pending = [normalized]
+            while pending:
+                current = pending.pop()
+                for suffix in MATCH_SUFFIXES:
+                    if current.endswith(suffix) and len(current) - len(suffix) >= 4:
+                        shortened = current[:-len(suffix)]
+                        if shortened not in variants:
+                            variants.add(shortened)
+                            pending.append(shortened)
+
+    value_without_prefix = raw
+    if value_without_prefix.startswith(("npm:", "git:")):
+        value_without_prefix = value_without_prefix.split(":", 1)[1]
+    if value_without_prefix.startswith("git+"):
+        value_without_prefix = value_without_prefix[4:]
+    value_without_prefix = value_without_prefix.strip()
+
+    # URLs are compared by full endpoint as well as by trustworthy GitHub/npm
+    # identity. The latter handles display names that differ from server keys.
+    url_value = value_without_prefix
+    if url_value.startswith("git@github.com:"):
+        url_value = "https://github.com/" + url_value.split(":", 1)[1]
+    elif url_value.startswith("ssh://git@github.com/"):
+        url_value = "https://github.com/" + url_value.split("github.com/", 1)[1]
+    elif url_value.startswith("github.com/"):
+        url_value = "https://" + url_value
+    if url_value.startswith(("http://", "https://")):
+        parts = urlsplit(url_value)
+        add((parts.hostname or "") + parts.path)
+        host = (parts.hostname or "").lower()
+        path_parts = [unquote(part) for part in parts.path.split("/") if part]
+        if host in ("github.com", "www.github.com") and len(path_parts) >= 2:
+            owner, repo = path_parts[0], path_parts[1].removesuffix(".git")
+            add(owner + "/" + repo)
+            if normalize_name(repo) not in GENERIC_REPO_NAMES:
+                add(repo)
+        elif host in ("npmjs.com", "www.npmjs.com"):
+            match = re.match(r"/package/(.+?)/?$", parts.path)
+            if match:
+                package = unquote(match.group(1))
+                add(package)
+                if package.startswith("@") and "/" in package:
+                    add(package.split("/", 1)[1])
+        return variants
+
+    # GitHub's scp-like clone syntax and plain owner/repo forms.
+    if value_without_prefix.startswith("git@github.com:"):
+        value_without_prefix = value_without_prefix.split(":", 1)[1]
+    if value_without_prefix.lower().startswith("github.com/"):
+        value_without_prefix = value_without_prefix[len("github.com/"):]
+    value_without_prefix = value_without_prefix.split("?", 1)[0].split("#", 1)[0]
+    value_without_prefix = value_without_prefix.removesuffix(".git")
+    value_without_prefix = _strip_package_version(value_without_prefix)
+    add(value_without_prefix)
+    if value_without_prefix.startswith("@") and "/" in value_without_prefix:
+        add(value_without_prefix.split("/", 1)[1])
+    elif "/" in value_without_prefix:
+        pieces = [part for part in value_without_prefix.split("/") if part]
+        if len(pieces) >= 2:
+            add("/".join(pieces[-2:]))
+            if normalize_name(pieces[-1]) not in GENERIC_REPO_NAMES:
+                add(pieces[-1])
+    return variants
+
+
+def _command_package_targets(value):
+    """Extract package/repository operands only from recognizable CLI positions."""
+    if isinstance(value, (list, tuple)):
+        tokens = [str(token) for token in value]
+    else:
+        try:
+            tokens = shlex.split(str(value or ""))
+        except ValueError:
+            tokens = []
+    targets = set()
+
+    def accept(token):
+        token = str(token or "").strip().strip("`\"'")
+        if token.startswith(("npm:", "git:", "git+", "http://", "https://", "git@github.com:")):
+            targets.add(token)
+        elif PACKAGE_TARGET_RE.fullmatch(token):
+            targets.add(token)
+
+    for index, token in enumerate(tokens):
+        low = token.lower()
+        if low.startswith("--package="):
+            accept(token.split("=", 1)[1])
+        elif low in ("--package", "--plugin") and index + 1 < len(tokens):
+            accept(tokens[index + 1])
+        elif low.startswith(("npm:", "git:", "git+", "https://github.com/", "http://github.com/", "git@github.com:")):
+            accept(token)
+        elif low in ("add", "install", "clone", "dlx", "uvx", "pipx", "npx", "bunx"):
+            for target in tokens[index + 1:index + 5]:
+                if target.startswith("-"):
+                    continue
+                accept(target)
+                if target in targets:
+                    break
+        elif low in ("npm", "pnpm", "yarn") and index + 1 < len(tokens):
+            next_token = tokens[index + 1].lower()
+            if next_token in ("exec", "dlx"):
+                for target in tokens[index + 2:index + 7]:
+                    if target.startswith("-"):
+                        continue
+                    accept(target)
+                    if target in targets:
+                        break
+    return targets
+
 
 def recommendation_identity_candidates(rec):
-    """Return exact local identifiers for a recommendation (display, package, and repo names)."""
-    candidates = {normalize_name(rec.get("name"))}
-    hint = str(rec.get("install_hint", "") or "").strip().strip("`")
-    try:
-        tokens = shlex.split(hint)
-    except ValueError:
-        tokens = []
-    for index, token in enumerate(tokens):
-        if token.startswith("npm:"):
-            candidates.add(normalize_name(token[4:]))
-        # Package names passed to common package/plugin installers are better
-        # identifiers than the human-readable catalog title.
-        if token in ("add", "install") and index + 1 < len(tokens):
-            target = tokens[index + 1]
-            if target.startswith("npm:"):
-                target = target[4:]
-            if re.fullmatch(r"(?:@[A-Za-z0-9_.-]+/)?[A-Za-z0-9_.-]+(?:@[A-Za-z0-9_.+-]+)?", target):
-                candidates.add(normalize_name(target))
-    source_url = str(rec.get("source_url", "") or "")
-    parts = urlsplit(source_url)
-    if (parts.hostname or "").lower() in ("github.com", "www.github.com"):
-        path_parts = [x for x in parts.path.split("/") if x]
-        if len(path_parts) >= 2:
+    """Return exact catalog, package, repo, and explicit alias identifiers."""
+    candidates = set()
+    for key in ("name", "package", "package_name", "slug", "repo", "repository", "aliases"):
+        value = rec.get(key, "")
+        for item in value if isinstance(value, (list, tuple, set)) else (value,):
+            candidates.update(identifier_variants(item))
+    for target in _command_package_targets(rec.get("install_hint", "")):
+        candidates.update(identifier_variants(target))
+    for key in ("source_url", "url", "repository", "repo"):
+        if rec.get(key):
+            candidates.update(identifier_variants(rec[key]))
+    name_key = normalize_name(rec.get("name"))
+    for candidate in list(candidates | {name_key}):
+        candidates.update(identifier_variants(candidate))
+        for alias in RECOMMENDATION_ALIASES.get(candidate, set()):
+            candidates.update(identifier_variants(alias))
+    claude_slug = globals().get("CLAUDE_SLUGS", {}).get(name_key)
+    if claude_slug:
+        candidates.update(identifier_variants(claude_slug))
+    return {candidate for candidate in candidates if candidate}
+
+
+def artifact_identity_variants(value):
+    """Names suitable for proving an artifact is present; keep aliases strict."""
+    raw = str(value or "").strip().strip("`\"'")
+    if not raw:
+        return set()
+    if raw.startswith(("npm:", "git:")):
+        raw = raw.split(":", 1)[1]
+    if raw.startswith("git+"):
+        raw = raw[4:]
+    if raw.startswith("git@github.com:"):
+        raw = "https://github.com/" + raw.split(":", 1)[1]
+    elif raw.startswith("ssh://git@github.com/"):
+        raw = "https://github.com/" + raw.split("github.com/", 1)[1]
+    elif raw.startswith("github.com/"):
+        raw = "https://" + raw
+    if raw.startswith(("http://", "https://")):
+        parts = urlsplit(raw)
+        host = (parts.hostname or "").lower()
+        path_parts = [unquote(part) for part in parts.path.split("/") if part]
+        if host in ("github.com", "www.github.com") and len(path_parts) >= 2:
             owner, repo = path_parts[0], path_parts[1].removesuffix(".git")
-            candidates.add(normalize_name(owner + "/" + repo))
-            if len(normalize_name(repo)) >= 6 and normalize_name(repo) not in {
-                    "skills", "plugins", "servers", "mcpservers", "agentskills"}:
-                candidates.add(normalize_name(repo))
-    elif (parts.hostname or "").lower() in ("npmjs.com", "www.npmjs.com"):
-        match = re.match(r"/package/(.+?)/?$", parts.path)
-        if match:
-            candidates.add(normalize_name(match.group(1)))
-    return {x for x in candidates if x}
+            result = {normalize_name(owner + "/" + repo)}
+            if normalize_name(repo) not in GENERIC_REPO_NAMES:
+                result.add(normalize_name(repo))
+            return {x for x in result if x}
+        if host in ("npmjs.com", "www.npmjs.com"):
+            match = re.match(r"/package/(.+?)/?$", parts.path)
+            raw = unquote(match.group(1)) if match else ""
+        else:
+            return set()
+    raw = _strip_package_version(raw).removesuffix(".git").strip("/\\")
+    if not raw:
+        return set()
+    result = {normalize_name(raw)}
+    if raw.startswith("@") and "/" in raw:
+        result.add(normalize_name(raw.split("/", 1)[1]))
+    elif "/" in raw:
+        parts = [piece for piece in raw.split("/") if piece]
+        if len(parts) >= 2:
+            result.add(normalize_name("/".join(parts[-2:])))
+            if normalize_name(parts[-1]) not in GENERIC_REPO_NAMES:
+                result.add(normalize_name(parts[-1]))
+    return {x for x in result if x}
+
+
+def recommendation_download_candidates(rec):
+    """Strong identifiers suitable for proving a local package/repo was downloaded."""
+    candidates = set()
+    for key in ("name", "package", "package_name", "slug", "repo", "repository"):
+        value = rec.get(key, "")
+        for item in value if isinstance(value, (list, tuple, set)) else (value,):
+            text = str(item or "").strip()
+            if key == "name" and not (
+                    text.startswith("@") or
+                    (re.fullmatch(r"[A-Za-z0-9_.-]+", text) and re.search(r"[-_.]", text))):
+                continue
+            candidates.update(artifact_identity_variants(item))
+    for target in _command_package_targets(rec.get("install_hint", "")):
+        candidates.update(artifact_identity_variants(target))
+    for key in ("source_url", "url", "repository", "repo"):
+        if rec.get(key):
+            candidates.update(artifact_identity_variants(rec[key]))
+    slug = globals().get("CLAUDE_SLUGS", {}).get(normalize_name(rec.get("name")))
+    if slug:
+        candidates.update(artifact_identity_variants(slug))
+    return candidates
+
+
+def installed_identity_candidates(installed_entry):
+    """Read every identity-bearing field emitted by client inventory collectors."""
+    candidates = set()
+    for key in ("name", "id", "serverName", "package", "package_name", "packageName",
+                "slug", "repo", "repository", "url", "source_url"):
+        value = installed_entry.get(key, "")
+        if value:
+            candidates.update(identifier_variants(value))
+    command = installed_entry.get("command", "")
+    args = installed_entry.get("args", [])
+    if isinstance(command, (list, tuple)):
+        command_tokens = [str(token) for token in command]
+    else:
+        try:
+            command_tokens = shlex.split(str(command or ""))
+        except ValueError:
+            command_tokens = []
+    arg_tokens = [str(token) for token in args] if isinstance(args, (list, tuple)) else []
+    for target in _command_package_targets(command_tokens + arg_tokens):
+        candidates.update(identifier_variants(target))
+    if command_tokens:
+        executable = Path(command_tokens[0]).name.lower()
+        if executable not in {"npx", "npm", "pnpm", "yarn", "bunx", "uvx", "pipx",
+                              "node", "python", "python3", "uv", "pip", "bash", "sh"}:
+            candidates.update(identifier_variants(executable))
+    # Pi checkout sources include github.com/OWNER/REPO even when the package
+    # display name is a different registry identifier.
+    source = str(installed_entry.get("source", "") or "")
+    if "github.com/" in source.lower() or source.lower().startswith("git@github.com:"):
+        candidates.update(identifier_variants(source))
+    return candidates
+
+
+def scoped_package_coordinates(record, installed=False):
+    """Return explicit npm scope/package pairs used to prevent scope collisions."""
+    values = []
+    keys = (("name", "package", "package_name", "packageName", "slug", "repo", "repository",
+             "source_url", "url") if installed else
+            ("name", "package", "package_name", "slug", "repo", "repository", "source_url", "url"))
+    for key in keys:
+        value = record.get(key, "")
+        values.extend(value if isinstance(value, (list, tuple, set)) else ([value] if value else []))
+    for key in ("install_hint",):
+        value = record.get(key, "")
+        values.extend(_command_package_targets(value))
+    if installed:
+        command = record.get("command", "")
+        try:
+            command_tokens = (list(command) if isinstance(command, (list, tuple))
+                              else shlex.split(str(command or "")))
+        except ValueError:
+            command_tokens = []
+        args = record.get("args", [])
+        if isinstance(args, (list, tuple)):
+            command_tokens.extend(str(token) for token in args)
+        values.extend(_command_package_targets(command_tokens))
+    coordinates = set()
+    for value in values:
+        raw = str(value or "").strip().strip("`\"'")
+        if raw.startswith(("npm:", "git:")):
+            raw = raw.split(":", 1)[1]
+        elif raw.startswith("git+"):
+            raw = raw[4:]
+        if raw.startswith(("http://", "https://")):
+            parts = urlsplit(raw)
+            if (parts.hostname or "").lower() in ("npmjs.com", "www.npmjs.com"):
+                match = re.match(r"/package/(.+?)/?$", parts.path)
+                raw = unquote(match.group(1)) if match else ""
+        raw = _strip_package_version(raw)
+        if raw.startswith("@") and "/" in raw:
+            scope, package = raw[1:].split("/", 1)
+            if scope and package:
+                coordinates.add((normalize_name(scope), package.strip().lower()))
+    return coordinates
+
+
+def ambiguous_scoped_aliases(recommendations):
+    """Bare artifact names shared by different npm scopes are not proof for either one."""
+    scopes_by_alias = {}
+    for rec in recommendations:
+        for scope, package in scoped_package_coordinates(rec):
+            for alias in identifier_variants(package):
+                scopes_by_alias.setdefault(alias, set()).add(scope)
+    return {alias for alias, scopes in scopes_by_alias.items() if len(scopes) > 1}
+
+
+def _filter_scope_collisions(matches, rec, installed_entry):
+    recommendation_scopes = scoped_package_coordinates(rec)
+    installed_scopes = scoped_package_coordinates(installed_entry, installed=True)
+    if not recommendation_scopes or not installed_scopes:
+        return matches
+    exact_scope_match = any(scope == other_scope and
+                            normalize_name(package) == normalize_name(other_package)
+                            for scope, package in recommendation_scopes
+                            for other_scope, other_package in installed_scopes)
+    if exact_scope_match:
+        return matches
+    # Both sides provide scoped package coordinates, but those coordinates do
+    # not identify the same package. Ignore only aliases derived from the bare
+    # package names; independently matching repo URLs/owner-repo IDs still count.
+    blocked = set().union(*(identifier_variants(package)
+                            for _, package in recommendation_scopes | installed_scopes))
+    return matches - blocked
 
 
 def recommendation_matches(rec, installed_entry):
-    candidates = recommendation_identity_candidates(rec)
-    installed_raw = str(installed_entry.get("name", "") or "").strip()
-    installed = normalize_name(installed_raw)
-    if not candidates or not installed:
-        return False
-    if installed in candidates:
+    """Match same-category installed rows via exact normalized identifiers."""
+    matches = recommendation_identity_candidates(rec) & installed_identity_candidates(installed_entry)
+    return bool(_filter_scope_collisions(matches, rec, installed_entry))
+
+
+def recommendation_cross_kind_matches(rec, installed_entry):
+    """Allow exact cross-category identities and curated semantic aliases only."""
+    installed_kind = installed_entry.get("kind")
+    rec_name = normalize_name(rec.get("name"))
+    entry_name = normalize_name(installed_entry.get("name"))
+    if rec_name and rec_name == entry_name and len(rec_name) >= 4 and rec_name not in {
+            "memory", "fetch", "time", "server", "servers", "plugin", "plugins",
+            "skill", "skills", "mcp", "tools", "tool"}:
         return True
-    git_match = re.search(r"(?:^|/)(?:github\.com/)?([^/]+)/([^/]+?)(?:\.git)?$",
-                          installed_raw, re.IGNORECASE)
-    if git_match:
-        owner, repo = git_match.groups()
-        if normalize_name(repo) in candidates or normalize_name(owner + "/" + repo) in candidates:
+
+    # A shared package/repository coordinate is stronger evidence than the
+    # inventory category label, which may reflect the client's storage model.
+    rec_coordinates = set()
+    for key in ("package", "package_name", "slug", "repo", "repository", "source_url", "url"):
+        value = rec.get(key, "")
+        for item in value if isinstance(value, (list, tuple, set)) else (value,):
+            rec_coordinates.update(identifier_variants(item))
+    for target in _command_package_targets(rec.get("install_hint", "")):
+        rec_coordinates.update(identifier_variants(target))
+    entry_coordinates = set()
+    for key in ("package", "package_name", "packageName", "slug", "repo", "repository", "url", "source_url"):
+        value = installed_entry.get(key, "")
+        if value:
+            entry_coordinates.update(identifier_variants(value))
+    command = installed_entry.get("command", "")
+    args = installed_entry.get("args", [])
+    try:
+        command_tokens = (list(command) if isinstance(command, (list, tuple))
+                          else shlex.split(str(command or "")))
+    except ValueError:
+        command_tokens = []
+    args = installed_entry.get("args", [])
+    if isinstance(args, (list, tuple)):
+        command_tokens.extend(str(token) for token in args)
+    for target in _command_package_targets(command_tokens):
+        entry_coordinates.update(identifier_variants(target))
+    source = str(installed_entry.get("source", "") or "")
+    if "github.com/" in source.lower() or source.lower().startswith("git@github.com:"):
+        entry_coordinates.update(identifier_variants(source))
+    if rec_coordinates & entry_coordinates:
+        coordinate_matches = _filter_scope_collisions(
+            rec_coordinates & entry_coordinates, rec, installed_entry)
+        if coordinate_matches:
             return True
-    # Catalog titles sometimes name a project while clients store a short key.
-    aliases = {
-        "githubmcpserver": {"github", "githubmcp", "githubmcpserver"},
-        "playwrightmcp": {"playwright", "playwrightmcp"},
-        "chromedevtoolsmcp": {"chromedevtools", "chromedevtoolsmcp"},
-        "modelcontextprotocolservers参考实现": {"filesystem", "fetch", "git", "memory", "time"},
-        "mattpocockskills": {"tdd", "codereview", "diagnosingbugs", "prototype", "triage"},
-        "addyosmaniagentskills": {"agentbrowser", "webdesignguidelines", "vercelreactbestpractices"},
-        "anthropicsskills": {"frontenddesign", "document", "pdf", "pptx"},
-        "superpowers": {"brainstorming", "writingplans", "executingplans", "testdrivendevelopment"},
+
+    allowed = set()
+    rec_keys = recommendation_identity_candidates(rec) | {rec_name}
+    for key in rec_keys:
+        for target in CROSS_KIND_ALIASES.get(key, {}).get(installed_kind, set()):
+            allowed.update(identifier_variants(target))
+    return bool(_filter_scope_collisions(
+        allowed & installed_identity_candidates(installed_entry), rec, installed_entry))
+
+
+def recommendation_matches_for_scope(rec, installed_entry):
+    if rec.get("kind") == installed_entry.get("kind"):
+        return recommendation_matches(rec, installed_entry)
+    return recommendation_cross_kind_matches(rec, installed_entry)
+
+
+def _artifact_variants(name):
+    raw = str(name or "").strip().strip("`\"'")
+    for extension in (".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".zip", ".vsix", ".whl", ".crate", ".gem"):
+        if raw.lower().endswith(extension):
+            raw = raw[:-len(extension)]
+            break
+    raw = re.sub(r"[-_.](?:main|master|develop|latest)$", "", raw, flags=re.I)
+    raw = re.sub(r"[-_.]v?\d+(?:[._-]\d+)*(?:[-+][A-Za-z0-9.-]+)?$", "", raw)
+    return artifact_identity_variants(raw)
+
+
+def downloaded_artifact_index(home):
+    """Index names in bounded conventional checkout/download roots, read-only."""
+    home = Path(home)
+    identifiers = set()
+    simple_roots = [home / "Downloads", home / "Download", home / "storage" / "downloads",
+                    home / "workspace", home / "src", home / "repos", home / "projects",
+                    home / "git", Path("/storage/emulated/0/Download"), Path("/sdcard/Download")]
+    nested_roots = [home / "workspace", home / "src", home / "repos", home / "projects", home / "git",
+                    home / ".pi" / "agent" / "git" / "github.com"]
+    for root in simple_roots:
+        try:
+            if not root.is_dir():
+                continue
+            for child in root.iterdir():
+                identifiers.update(_artifact_variants(child.name))
+        except OSError:
+            continue
+    # Repositories may be checked out as OWNER/REPO. Restrict nesting to known
+    # source roots and one owner level rather than recursively crawling the home.
+    for root in nested_roots:
+        try:
+            if not root.is_dir():
+                continue
+            for owner in root.iterdir():
+                if not owner.is_dir():
+                    continue
+                for repo in owner.iterdir():
+                    identifiers.update(_artifact_variants(repo.name))
+        except OSError:
+            continue
+    return identifiers
+
+
+def local_inventory_row(entry, client, installed=True):
+    """Adapt a client-scoped local artifact into the common display row shape."""
+    name = str(entry.get("name") or entry.get("id") or "").strip()
+    if not name:
+        return None
+    kind = entry.get("kind") if entry.get("kind") in KINDS else "other"
+    sources = entry.get("sources")
+    if not isinstance(sources, (list, tuple)):
+        sources = [entry.get("source") or "本地清单"]
+    sources = list(dict.fromkeys(safe_text(source, 300) for source in sources if source))
+    state = "installed" if installed else "downloaded_not_installed"
+    label = "本地已装" if installed else "本地已下载"
+    return {
+        "id": stable_id(name, kind, [client]), "name": name, "kind": kind,
+        "clients": [client], "score": 0, "tier": "optional",
+        **specificity_for_clients([client]),
+        "details": str(entry.get("description") or f"本地扫描发现此项；来源：{label}。"),
+        "source_url": "", "install_hint": "", "origin": "local_inventory",
+        "status": "installed" if installed else "missing",
+        "download_state": state,
+        "download_note": ("本地客户端清单中存在此项；已确认安装。" if installed else
+                          "本地客户端关联的检出目录中存在此项；客户端安装清单未找到它。"),
+        "local_inventory": True, "local_source": label, "local_sources": sources,
     }
-    if any(installed in aliases.get(candidate, set()) for candidate in candidates):
-        return True
-    # Allow package names with a conventional ecosystem suffix, but compare
-    # complete normalized identifiers (never substring matches).
-    suffixes = ("mcpserver", "mcp", "plugin", "extension", "skill")
-    for candidate in candidates:
-        for suffix in suffixes:
-            if candidate.endswith(suffix) and len(candidate) > len(suffix) + 3:
-                if candidate[:-len(suffix)] == installed:
-                    return True
-            if installed.endswith(suffix) and len(installed) > len(suffix) + 3:
-                if installed[:-len(suffix)] == candidate:
-                    return True
-    return False
 
 
 class Recommender:
@@ -673,16 +1099,21 @@ class Recommender:
         catalog = parse_catalog()
         extras = load_extra_recommendations(self.extra_path)
         combined = catalog + extras
+        ambiguous_download_aliases = ambiguous_scoped_aliases(combined)
         package_specs = sorted({self.package_spec_for(rec, client)
                                 for rec in combined
                                 for client in rec.get("clients", [])
                                 if client in detected} - {""})
         cache_results = self.npm_cache_lookup(package_specs)
+        downloaded_artifacts = downloaded_artifact_index(self.home)
         clients = []
         totals = {"installed": 0, "seeded": 0, "missing": 0,
                   "unknown": 0, "not_applicable": 0}
         download_totals = {"installed": 0, "downloaded_not_installed": 0,
                            "not_downloaded": 0, "unknown": 0}
+        catalog_state_counts = {"installed": 0, "downloaded_not_installed": 0,
+                                "not_downloaded": 0, "unknown": 0}
+        local_merge_counts = {"installed": 0, "downloaded_not_installed": 0}
         for client in CLIENT_IDS:
             groups = {kind: [] for kind in KINDS}
             seen = set()
@@ -693,9 +1124,7 @@ class Recommender:
                     continue
                 seen.add(rec["id"])
                 matches = [e for e in installed[client]
-                           if ((e.get("kind") == rec["kind"] and recommendation_matches(rec, e)) or
-                               normalize_name(e.get("name")) in CROSS_KIND_ALIASES.get(
-                                   normalize_name(rec.get("name")), {}).get(e.get("kind"), set()))]
+                           if recommendation_matches_for_scope(rec, e)]
                 if matches:
                     status = "installed"
                     totals["installed"] += 1
@@ -710,18 +1139,70 @@ class Recommender:
                     # local evidence. Only the current client inventory can prove installation.
                     status = "missing"
                     totals["missing"] += 1
-                local_download_match = any(
-                    entry.get("kind") == rec["kind"] and recommendation_matches(rec, entry)
-                    for entry in downloaded_inventory[client])
+                matched_downloads = [entry for entry in downloaded_inventory[client]
+                                     if recommendation_matches_for_scope(rec, entry)]
+                artifact_download_match = bool(
+                    (recommendation_download_candidates(rec) - ambiguous_download_aliases)
+                    & downloaded_artifacts)
+                local_download_match = bool(matched_downloads or artifact_download_match)
                 download_state, download_note = self.download_state(
                     rec, client, status, cache_results, scan_errors.get(client, ""),
                     local_download_match=local_download_match)
                 if client in detected:
                     download_totals[download_state] += 1
+                    catalog_state_counts[download_state] += 1
+                local_sources = []
+                if matches:
+                    local_sources.append("本地已装")
+                    for entry in matches:
+                        local_sources.extend(entry.get("sources", [entry.get("source", "")]))
+                elif matched_downloads:
+                    local_sources.append("本地已下载")
+                    for entry in matched_downloads:
+                        local_sources.extend(entry.get("sources", [entry.get("source", "")]))
+                elif artifact_download_match:
+                    local_sources.append("本地下载目录/检出目录")
+                local_metadata = {}
+                if matches:
+                    local_metadata = {"local_source": "本地已装",
+                                      "local_sources": list(dict.fromkeys(local_sources)),
+                                      "local_inventory": True}
+                elif local_download_match:
+                    local_metadata = {"local_source": "本地已下载",
+                                      "local_sources": list(dict.fromkeys(local_sources)),
+                                      "local_inventory": True}
                 groups[rec["kind"]].append({**rec, "tier": rec.get("tier", tier_for_score(rec["score"])),
                                              **specificity_for_clients(rec.get("clients", [])),
                                              "status": status, "download_state": download_state,
-                                             "download_note": download_note})
+                                             "download_note": download_note, **local_metadata})
+
+            # Matching catalog rows already represent installed entries. Add
+            # only local items that have no equivalent recommendation row.
+            for entry in installed[client]:
+                if any(recommendation_matches_for_scope(rec, entry)
+                       for rec in combined if client in rec.get("clients", CLIENT_IDS)):
+                    continue
+                row = local_inventory_row(entry, client, installed=True)
+                if row:
+                    groups[row["kind"]].append(row)
+                    local_merge_counts["installed"] += 1
+                    if client in detected:
+                        download_totals["installed"] += 1
+                    totals["installed"] += 1
+
+            # Pi Git checkouts are client-scoped download evidence, not installed
+            # extensions. Surface unmatched checkouts without duplicating catalog rows.
+            for entry in downloaded_inventory[client]:
+                if any(recommendation_matches_for_scope(rec, entry)
+                       for rec in combined if client in rec.get("clients", CLIENT_IDS)):
+                    continue
+                row = local_inventory_row(entry, client, installed=False)
+                if row:
+                    groups[row["kind"]].append(row)
+                    local_merge_counts["downloaded_not_installed"] += 1
+                    if client in detected:
+                        download_totals["downloaded_not_installed"] += 1
+                    totals["missing"] += 1
             for kind in KINDS:
                 groups[kind].sort(key=lambda x: (-int(x.get("score", 0)), x["name"].lower()))
             client_download_counts = {name: sum(1 for group in groups.values() for item in group
@@ -740,6 +1221,8 @@ class Recommender:
         common = global_recommendations(clients, combined, detected)
         self._last_scan = {"clients": clients, "detected": detected, "totals": totals,
                            "scan_errors": scan_errors,
+                           "catalog_download_state_counts": catalog_state_counts,
+                           "local_merge_counts": local_merge_counts,
                            "download_state_counts": download_totals,
                            "global_recommendations": common}
         return self._last_scan
@@ -840,29 +1323,29 @@ class Recommender:
         return self.npm_cache_lookup([package_spec]).get(package_spec)
 
     def package_spec_for(self, rec, client):
-        """Extract an explicit npm package coordinate; never guess from a display title."""
+        """Extract explicit npm coordinates from install commands or npm project URLs."""
         hint = str(rec.get("install_hint", "") or "").strip().strip("`")
-        try:
-            tokens = shlex.split(hint)
-        except ValueError:
-            tokens = []
         target = ""
-        if len(tokens) >= 3 and tokens[:2] == ["pi", "install"]:
-            target = tokens[2]
-        elif len(tokens) >= 4 and tokens[:3] == ["opencode", "plugin", "add"]:
-            target = tokens[3]
-        elif len(tokens) >= 6 and tokens[:2] == ["dsh", "plugin"] and tokens[2] == "--profile" and tokens[4] == "add":
-            target = tokens[5]
-        else:
-            target = next((token for token in tokens if token.startswith("npm:")), "")
-        if target.startswith("npm:"):
-            target = target[4:]
+        targets = _command_package_targets(hint)
+        for candidate in sorted(targets):
+            if candidate.startswith("npm:"):
+                candidate = candidate[4:]
+            if candidate.startswith("@"):  # scoped npm package; optionally versioned
+                if re.fullmatch(r"@[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:@[A-Za-z0-9_.+-]+)?", candidate):
+                    target = candidate
+                    break
+            elif re.fullmatch(r"[A-Za-z0-9_.-]+(?:@[A-Za-z0-9_.+-]+)?", candidate):
+                target = candidate
+                break
+        if not target and client == "dsh" and str(rec.get("name", "")).startswith("@"):
+            # DSH catalog entries use their explicit npm scope as the package ID.
+            target = str(rec["name"])
         if not target:
             parts = urlsplit(str(rec.get("source_url", "") or ""))
             if (parts.hostname or "").lower() in ("npmjs.com", "www.npmjs.com"):
                 match = re.match(r"/package/(.+?)/?$", parts.path)
                 if match:
-                    target = match.group(1)
+                    target = unquote(match.group(1))
         if re.fullmatch(r"(?:@[A-Za-z0-9_.-]+/)?[A-Za-z0-9_.-]+(?:@[A-Za-z0-9_.+-]+)?", target):
             return target
         return ""
@@ -879,7 +1362,7 @@ class Recommender:
         if status != "missing":
             return "unknown", "状态值不受支持，无法判断。"
         if local_download_match:
-            return "downloaded_not_installed", "本机 Pi Git 包目录存在匹配仓库，但 settings.json 未声明该包；按已下载未安装处理。"
+            return "downloaded_not_installed", "本机常见下载目录或检出目录中存在与推荐项包名/仓库名完全对应的本地文件；客户端安装清单未找到它。"
         package = self.package_spec_for(rec, client)
         if package:
             if package not in cache_results:
@@ -926,6 +1409,9 @@ class Recommender:
             if client not in CLIENT_IDS or kind not in KINDS:
                 raise ValueError("Invalid install scope")
             for rec in lookup[client]["recommendations"][kind]:
+                # Inventory-only rows are evidence, not install recommendations.
+                if rec.get("origin") == "local_inventory":
+                    continue
                 wanted = selected_by_scope is not None and rec["id"] in selected_by_scope.get((client, kind), set())
                 if selected_by_scope is None and rec["status"] != "missing":
                     continue
@@ -1334,6 +1820,8 @@ class Recommender:
         state = self.scan()
         return {"clients": state["clients"], "detected": state["detected"],
                 "totals": state["totals"], "scan_errors": state.get("scan_errors", {}),
+                "catalog_download_state_counts": state.get("catalog_download_state_counts", {}),
+                "local_merge_counts": state.get("local_merge_counts", {}),
                 "download_state_counts": state.get("download_state_counts", {}),
                 "global_recommendations": state.get("global_recommendations", []),
                 "config": self.safe_config(),
@@ -1530,10 +2018,10 @@ function normName(s){return String(s||'').toLowerCase().replace(/^(npm:|git:)/,'
 function resolveBatchSelection(picks,target,currentState){const selected=[],scopes=[];for(const pick of picks){let source;if(pick.global){source=(currentState.global_recommendations||[]).find(r=>r.kind===pick.kind&&normName(r.name)===normName(pick.name))}else{const c=currentState.clients.find(x=>x.id===pick.client);source=c&&c.recommendations[pick.kind].find(r=>r.id===pick.id)}if(!source)continue;let targets=target==='global'?(source.clients||[]):[target.slice(7)];targets=targets.filter(cid=>currentState.detected.includes(cid)&&(source.clients||[]).includes(cid));for(const cid of targets){const c=currentState.clients.find(x=>x.id===cid),rec=c&&c.recommendations[pick.kind].find(r=>normName(r.name)===normName(source.name));if(!rec)continue;const key=[cid,pick.kind,rec.id].join('|');if(selected.some(x=>x._key===key))continue;selected.push({client:cid,kind:pick.kind,id:rec.id,_key:key});if(!scopes.some(x=>x.client===cid&&x.kind===pick.kind))scopes.push({client:cid,kind:pick.kind})}}return {scopes,selected:selected.map(({_key,...x})=>x)}}
 function buildBatchPlan(){const result=resolveBatchSelection(selectedItems(),$('batchTarget').value,state);if(!result.selected.length){setStatus('所选条目在该安装目标上没有适用且已检测的客户端。','warn');return}makePlan(result.scopes,result.selected)}
 function downloadLabel(code){return ({installed:'已安装',downloaded_not_installed:'已下载但未安装',not_downloaded:'未下载',unknown:'未知',not_applicable:'客户端未检测'})[code]||'未知'}
-function itemHtml(client,kind,item,globalView=false){const tier=item.tier||'important',specificity=item.specificity||((item.clients||[]).length===1?'exclusive':'common'),clientStatuses=(item.client_statuses||[]).filter(x=>x.detected),downloadStates=globalView?clientStatuses.map(x=>x.download_state||'unknown'):[item.download_state||'unknown'];const stateText=globalView?clientStatuses.map(x=>`${esc(x.client_name)}：${downloadLabel(x.download_state)}`).join(' · '):downloadLabel(item.download_state);const targets=globalView?clientStatuses.filter(x=>x.id).map(x=>({client:x.client,id:x.id,name:x.client_name})):((item.clients||[]).filter(id=>state.detected.includes(id)).map(id=>{const c=state.clients.find(x=>x.id===id),rec=c&&c.recommendations[kind].find(r=>r.id===item.id||normName(r.name)===normName(item.name));return rec?{client:id,id:rec.id,name:c.name}:null}).filter(Boolean));const targetData=esc(JSON.stringify(targets));const options=`<option value="all">所有适用且已检测客户端</option>`+targets.map(t=>`<option value="${esc(t.client)}">仅 ${esc(t.name)}</option>`).join('');const targetControl=targets.length?`<div class="install-row"><select class="item-target" aria-label="选择安装目标">${options}</select><button class="secondary onePlan" data-kind="${kind}" data-targets="${targetData}">单项安装计划</button></div>`:'<div class="muted">没有适用且已检测的安装目标。</div>';const applicable=(item.clients||[]).map(id=>state.clients.find(c=>c.id===id)?.name||id).join('、');const searchText=[item.name,item.details||'',applicable,KIND_LABEL[kind]].join(' ').toLowerCase();const canPick=globalView?targets.length>0:state.detected.includes(client);const pick=canPick?`<input class="pick" type="checkbox" data-id="${esc(item.id)}" data-client="${esc(client)}" data-kind="${kind}" data-name="${esc(item.name)}" data-global="${globalView}">`:'';const stateClass=downloadStates.includes('installed')?'ok':downloadStates.includes('not_downloaded')||downloadStates.includes('downloaded_not_installed')?'warn':'';const summary=globalView?item.download_state_summary||{}:null;const stateSummary=globalView?`<div class="status-summary"><span>已安装 ${summary.installed||0}</span><span>已下载未安装 ${summary.downloaded_not_installed||0}</span><span>未下载 ${summary.not_downloaded||0}</span><span>未知 ${summary.unknown||0}</span></div>`:'';const evidenceNote=globalView?clientStatuses.filter(x=>x.download_state==='unknown'||x.download_state==='not_applicable').map(x=>`${x.client_name}：${x.download_note||'未检测到客户端'}`).join(' · '):(['unknown','not_applicable'].includes(item.download_state)?(item.download_note||''):'' );return `<article class="item rec-card" data-tier="${tier}" data-kind="${kind}" data-download="${downloadStates.join(',')}" data-search="${esc(searchText)}"><div class="itemtitle"><div class="selection">${pick}<strong>${esc(item.name)}</strong><span class="status ${stateClass}" title="${esc(globalView?'逐客户端状态':'本客户端状态')}">${stateText}</span></div><span class="score">${'★'.repeat(Math.max(0,Math.min(5,Number(item.score)||0)))} ${esc(item.score)}/5</span></div><div class="item-meta"><span class="status tier-${tier}">${tier==='required'?'必备':tier==='optional'?'可选':'重要'}</span><span class="status scope-${specificity}">${specificity==='exclusive'?'客户端专属':'通用共享'}</span><span class="status">${esc(KIND_LABEL[kind])}</span></div><div class="muted">适用客户端：${esc(applicable||'—')}${globalView?`<br>逐客户端状态：${stateText}`:`<br>本客户端状态：${stateText}`}</div>${stateSummary}${evidenceNote?`<div class="muted">状态说明：${esc(evidenceNote)}</div>`:''}<div class="summary">${esc(item.details||'')}</div>${item.source_url?`<div><a href="${esc(item.source_url)}" target="_blank" rel="noreferrer">来源 / 项目页</a></div>`:''}${item.origin==='search'?'<span class="status">搜索新增</span>':''}${targetControl}</article>`}
+function itemHtml(client,kind,item,globalView=false){const tier=item.tier||'important',specificity=item.specificity||((item.clients||[]).length===1?'exclusive':'common'),clientStatuses=(item.client_statuses||[]).filter(x=>x.detected),downloadStates=globalView?clientStatuses.map(x=>x.download_state||'unknown'):[item.download_state||'unknown'];const stateText=globalView?clientStatuses.map(x=>`${esc(x.client_name)}：${downloadLabel(x.download_state)}`).join(' · '):downloadLabel(item.download_state);const targets=globalView?clientStatuses.filter(x=>x.id).map(x=>({client:x.client,id:x.id,name:x.client_name})):((item.clients||[]).filter(id=>state.detected.includes(id)).map(id=>{const c=state.clients.find(x=>x.id===id),rec=c&&c.recommendations[kind].find(r=>r.id===item.id||normName(r.name)===normName(item.name));return rec?{client:id,id:rec.id,name:c.name}:null}).filter(Boolean));const targetData=esc(JSON.stringify(targets));const options=`<option value="all">所有适用且已检测客户端</option>`+targets.map(t=>`<option value="${esc(t.client)}">仅 ${esc(t.name)}</option>`).join('');const targetControl=item.local_inventory?'<div class="muted">本地证据项不生成安装计划。</div>':targets.length?`<div class="install-row"><select class="item-target" aria-label="选择安装目标">${options}</select><button class="secondary onePlan" data-kind="${kind}" data-targets="${targetData}">单项安装计划</button></div>`:'<div class="muted">没有适用且已检测的安装目标。</div>';const applicable=(item.clients||[]).map(id=>state.clients.find(c=>c.id===id)?.name||id).join('、');const searchText=[item.name,item.details||'',applicable,KIND_LABEL[kind]].join(' ').toLowerCase();const canPick=!item.local_inventory&&(globalView?targets.length>0:state.detected.includes(client));const pick=canPick?`<input class="pick" type="checkbox" data-id="${esc(item.id)}" data-client="${esc(client)}" data-kind="${kind}" data-name="${esc(item.name)}" data-global="${globalView}">`:'';const stateClass=downloadStates.includes('installed')?'ok':downloadStates.includes('not_downloaded')||downloadStates.includes('downloaded_not_installed')?'warn':'';const summary=globalView?item.download_state_summary||{}:null;const stateSummary=globalView?`<div class="status-summary"><span>已安装 ${summary.installed||0}</span><span>已下载未安装 ${summary.downloaded_not_installed||0}</span><span>未下载 ${summary.not_downloaded||0}</span><span>未知 ${summary.unknown||0}</span></div>`:'';const evidenceNote=globalView?clientStatuses.filter(x=>x.download_state==='unknown'||x.download_state==='not_applicable').map(x=>`${x.client_name}：${x.download_note||'未检测到客户端'}`).join(' · '):(['unknown','not_applicable'].includes(item.download_state)?(item.download_note||''):'' );return `<article class="item rec-card" data-tier="${tier}" data-kind="${kind}" data-download="${downloadStates.join(',')}" data-search="${esc(searchText)}"><div class="itemtitle"><div class="selection">${pick}<strong>${esc(item.name)}</strong><span class="status ${stateClass}" title="${esc(globalView?'逐客户端状态':'本客户端状态')}">${stateText}</span></div>${item.local_inventory?'<span class="status">本地清单</span>':`<span class="score">${'★'.repeat(Math.max(0,Math.min(5,Number(item.score)||0)))} ${esc(item.score)}/5</span>`}</div><div class="item-meta"><span class="status tier-${tier}">${tier==='required'?'必备':tier==='optional'?'可选':'重要'}</span><span class="status scope-${specificity}">${specificity==='exclusive'?'客户端专属':'通用共享'}</span><span class="status">${esc(KIND_LABEL[kind])}</span>${item.local_source?`<span class="status">${esc(item.local_source)}</span>`:''}</div>${item.local_sources&&item.local_sources.length?`<div class="muted">本地来源：${esc(item.local_sources.join('；'))}</div>`:''}<div class="muted">适用客户端：${esc(applicable||'—')}${globalView?`<br>逐客户端状态：${stateText}`:`<br>本客户端状态：${stateText}`}</div>${stateSummary}${evidenceNote?`<div class="muted">状态说明：${esc(evidenceNote)}</div>`:''}<div class="summary">${esc(item.details||'')}</div>${item.source_url?`<div><a href="${esc(item.source_url)}" target="_blank" rel="noreferrer">来源 / 项目页</a></div>`:''}${item.origin==='search'?'<span class="status">搜索新增</span>':''}${targetControl}</article>`}
 function bindItemPlans(){document.querySelectorAll('.onePlan').forEach(b=>b.onclick=()=>{const targets=JSON.parse(b.dataset.targets||'[]'),select=b.parentElement.querySelector('.item-target'),choice=select.value,chosen=choice==='all'?targets:targets.filter(t=>t.client===choice);const selected=chosen.map(t=>({client:t.client,kind:b.dataset.kind,id:t.id}));if(!selected.length)return;makePlan(selected.map(x=>({client:x.client,kind:x.kind})),selected)});document.querySelectorAll('.pick').forEach(x=>x.addEventListener('change',syncChosen));syncChosen()}
 function applyFilters(){const search=($('filterSearch').value||'').trim().toLowerCase(),tier=$('tierFilter').value,kind=$('kindFilter').value,status=$('statusFilter').value;document.querySelectorAll('.rec-card').forEach(card=>{const states=(card.dataset.download||'').split(',');const visible=(!search||(card.dataset.search||'').includes(search))&&(tier==='all'||card.dataset.tier===tier)&&(kind==='all'||card.dataset.kind===kind)&&(status==='all'||states.includes(status));card.classList.toggle('filtered-out',!visible)});document.querySelectorAll('#clientView .section').forEach(sec=>sec.classList.toggle('filtered-out',!sec.querySelector('.rec-card:not(.filtered-out)')))}
-function renderGlobal(){const rows=state.global_recommendations||[],sections=KINDS.map(kind=>{const items=rows.filter(x=>x.kind===kind);return `<section class="section"><div class="bar"><h2>${KIND_LABEL[kind]} · ${items.length}</h2><span class="muted">共用条目；专属项目已排除</span></div>${items.length?items.map(x=>itemHtml('global',kind,x,true)).join(''):'<p class="muted">本类暂无通用推荐。</p>'}</section>`}).join('');$('clientView').innerHTML=`<section class="clientbox"><div class="bar"><h2>全局通用推荐</h2><span class="status scope-common">${rows.length} 项 · 不含客户端专属</span></div><p class="muted">按名称与类别去重。状态汇总仅统计实际检测到且适用的客户端；未知状态不会当作缺失。</p></section>${sections}`;bindItemPlans();applyFilters()}
+function renderGlobal(){const rows=state.global_recommendations||[],counts=state.download_state_counts||{},sections=KINDS.map(kind=>{const items=rows.filter(x=>x.kind===kind);return `<section class="section"><div class="bar"><h2>${KIND_LABEL[kind]} · ${items.length}</h2><span class="muted">共用条目；专属项目已排除</span></div>${items.length?items.map(x=>itemHtml('global',kind,x,true)).join(''):'<p class="muted">本类暂无通用推荐。</p>'}</section>`}).join('');$('clientView').innerHTML=`<section class="clientbox"><div class="bar"><h2>全局通用推荐</h2><span class="status scope-common">${rows.length} 项 · 不含客户端专属</span></div><p class="muted">按名称与类别去重。状态汇总仅统计实际检测到且适用的客户端；未知状态不会当作缺失。</p><div class="status-summary"><span>本地已安装 ${counts.installed||0}（逐客户端）</span><span>已下载未安装 ${counts.downloaded_not_installed||0}</span><span>未下载 ${counts.not_downloaded||0}</span><span>未知 ${counts.unknown||0}</span></div></section>${sections}`;bindItemPlans();applyFilters()}
 function renderClient(){if(!state)return;renderTabs();if(currentClient==='global'){renderGlobal();return}const c=state.clients.find(x=>x.id===currentClient);if(!c)return;const counts=c.download_state_counts||{},sections=Object.entries(c.recommendations).map(([kind,items])=>`<section class="section"><div class="bar"><h2>${KIND_LABEL[kind]} · ${items.length}</h2>${installButton(c.id,kind)}</div>${items.length?items.map(x=>itemHtml(c.id,kind,x)).join(''):'<p class="muted">本类暂无推荐。</p>'}</section>`).join('');$('clientView').innerHTML=`<section class="clientbox"><div class="bar"><h2>${esc(c.name)}</h2><span class="status ${c.detected?'ok':'warn'}">${c.detected?'已检测':'未检测到'}</span></div><p class="muted">${c.config_found?'发现配置目录/文件':c.binary_found?'仅在 PATH 中发现命令':'没有发现配置或可执行命令'}；盘点检测到 ${c.installed_count} 个本客户端已装项。${!c.detected?'未检测客户端推荐仅供浏览，不参与本地状态统计。':''}</p><div class="status-summary"><span>已安装 ${counts.installed||0}</span><span>已下载未安装 ${counts.downloaded_not_installed||0}</span><span>未下载 ${counts.not_downloaded||0}</span><span>未知 ${counts.unknown||0}</span></div></section>${sections}`;document.querySelectorAll('[data-install]').forEach(b=>b.onclick=()=>makePlan([{client:b.dataset.install,kind:b.dataset.kind}]));bindItemPlans();applyFilters()}
 function syncChosen(){const selected=selectedItems();$('selectedBtn').disabled=selected.length===0||busy;$('selectedBtn').textContent=selected.length?`批量安装所选（${selected.length}）`:'安装所选项';if(selected.length)$('status').textContent=`已选择 ${selected.length} 项；目标：${$('batchTarget').selectedOptions?.[0]?.textContent||'全局'}；先预览，再确认执行。`}
 async function refresh(){setBusy(true);setStatus('正在只读扫描客户端配置与本地包缓存…');try{state=await api('/api/scan',{});currentClient=currentClient||'global';showStats();fillBatchTargets();fillConfig(state.config);renderClient();setStatus('查验完成；没有修改客户端配置。','ok');await refreshLogs()}catch(e){setStatus('查验失败：'+e.message,'bad')}finally{setBusy(false)}}
@@ -1680,7 +2168,7 @@ def self_test():
     assert set(KIND_LABEL) == set(KINDS) and "__KIND_LABELS__" in HTML_PAGE
     for label in ("全局通用", "必备", "重要", "可选", "客户端专属", "通用共享",
                   "filterSearch", "tierFilter", "kindFilter", "statusFilter", "批量安装目标",
-                  "未下载", "已下载但未安装", "已安装", "留空继承", "客户端未检测"):
+                  "未下载", "已下载但未安装", "已安装", "本地清单", "本地来源", "留空继承", "客户端未检测"):
         assert label in HTML_PAGE, label
     assert tier_label("required") == "必备" and tier_label("important") == "重要" and tier_label("optional") == "可选"
     repo_rec = {"name": "Friendly title", "kind": "plugin",
@@ -1692,6 +2180,87 @@ def self_test():
                                   {"name": "@exampleorg/scoped_package", "kind": "plugin"})
     assert recommendation_matches({"name": "GitHub MCP Server", "kind": "mcp"},
                                   {"name": "github", "kind": "mcp"})
+    match_fixtures = [
+        ({"name": "MCP Toolbox for Databases", "kind": "mcp",
+          "source_url": "https://github.com/googleapis/mcp-toolbox-sdk"},
+         {"name": "toolbox", "kind": "mcp", "command": "npx",
+          "args": ["-y", "@googleapis/mcp-toolbox-sdk"]}),
+        ({"name": "OpenViking OpenCode Plugin", "kind": "plugin",
+          "source_url": "https://www.npmjs.com/package/@openviking/opencode-plugin"},
+         {"name": "@OpenViking/opencode_plugin@1.2.3", "kind": "plugin"}),
+        ({"name": "pi-web-access", "kind": "plugin"},
+         {"name": "web_access", "kind": "plugin"}),
+        ({"name": "Code Review", "kind": "plugin", "source_url": "https://claude.com/plugins"},
+         {"name": "code-review@claude-plugins-official", "kind": "plugin"}),
+        ({"name": "Serena", "kind": "mcp", "source_url": "https://github.com/oraios/serena"},
+         {"name": "custom-server", "kind": "mcp", "url": "https://github.com/oraios/serena"}),
+        ({"name": "GitHub MCP Server", "kind": "mcp"},
+         {"name": "github-plugin", "kind": "plugin"}),
+        ({"name": "MCP Toolbox for Databases", "kind": "mcp",
+          "source_url": "https://github.com/googleapis/mcp-toolbox-sdk"},
+         {"name": "MCP_Toolbox_SDK", "kind": "mcp"}),
+        ({"name": "Chrome DevTools MCP", "kind": "mcp",
+          "source_url": "https://www.npmjs.com/package/chrome-devtools-mcp"},
+         {"name": "chrome-devtools-plugin", "kind": "plugin"}),
+        ({"name": "Superpowers", "kind": "skill",
+          "source_url": "https://github.com/obra/superpowers"},
+         {"name": "brainstorming", "kind": "skill"}),
+        ({"name": "Serena", "kind": "mcp"},
+         {"name": "Serena", "kind": "plugin"}),
+        ({"name": "Serena", "kind": "mcp",
+          "source_url": "https://github.com/oraios/serena"},
+         {"name": "local-tool", "kind": "plugin",
+          "repository": "https://github.com/oraios/serena"}),
+        ({"name": "skillshare", "kind": "other"},
+         {"name": "skillshare", "kind": "plugin"}),
+    ]
+    assert all(recommendation_matches_for_scope(rec, entry)
+               for rec, entry in match_fixtures), [
+                   (rec["name"], entry["name"])
+                   for rec, entry in match_fixtures
+                   if not recommendation_matches_for_scope(rec, entry)]
+    assert not recommendation_matches_for_scope(
+        {"name": "Serena", "kind": "mcp"}, {"name": "serenabot", "kind": "mcp"})
+    assert not recommendation_matches_for_scope(
+        {"name": "Serena", "kind": "mcp"}, {"name": "serena-helper", "kind": "plugin"})
+    assert not recommendation_matches_for_scope(
+        {"name": "@archcore/opencode-plugin", "kind": "plugin"},
+        {"name": "@openviking/opencode-plugin", "kind": "plugin"})
+    assert Recommender.__new__(Recommender).package_spec_for(
+        {"name": "MCP Toolbox", "install_hint": "npx -y @googleapis/mcp-toolbox-sdk"},
+        "codex") == "@googleapis/mcp-toolbox-sdk"
+    with tempfile.TemporaryDirectory(dir=str(APP_DIR)) as artifact_root:
+        artifact_home = Path(artifact_root) / "home"
+        downloads = artifact_home / "Downloads"
+        downloads.mkdir(parents=True)
+        (downloads / "mcp-toolbox-sdk-main.zip").write_bytes(b"fixture")
+        checkout = artifact_home / "workspace" / "oraios" / "serena"
+        checkout.mkdir(parents=True)
+        artifact_index = downloaded_artifact_index(artifact_home)
+        assert recommendation_download_candidates(match_fixtures[0][0]) & artifact_index
+        assert recommendation_download_candidates(match_fixtures[4][0]) & artifact_index
+        memory_rec = {"name": "@hcflabs/pi-memory", "kind": "plugin"}
+        assert not recommendation_download_candidates(memory_rec) & _artifact_variants("memory-main.zip")
+        assert recommendation_download_candidates(memory_rec) & _artifact_variants("pi-memory-main.zip")
+        assert not recommendation_download_candidates({
+            "name": "Gmail", "kind": "plugin",
+            "source_url": "https://developers.openai.com/codex/plugins"}) & _artifact_variants("gmail-main.zip")
+        scoped_download_recs = [
+            {"name": "@archcore/opencode-plugin", "kind": "plugin"},
+            {"name": "@openviking/opencode-plugin", "kind": "plugin"},
+        ]
+        ambiguous = ambiguous_scoped_aliases(scoped_download_recs)
+        assert "opencodeplugin" in ambiguous
+        assert not ((recommendation_download_candidates(scoped_download_recs[0]) - ambiguous) &
+                    _artifact_variants("opencode-plugin-main.zip"))
+        generic_alias_rec = {"name": "modelcontextprotocol/servers 参考实现", "kind": "mcp",
+                             "source_url": "https://github.com/modelcontextprotocol/servers"}
+        assert not recommendation_download_candidates(generic_alias_rec) & {"memory"}
+        assert Recommender.__new__(Recommender).download_state(
+            match_fixtures[0][0], "codex", "missing", {}, local_download_match=True
+        )[0] == "downloaded_not_installed"
+    print("MATCH_FIXTURES_OK installed=%d/%d negative=3/3 download_artifact=1" %
+          (len(match_fixtures), len(match_fixtures)))
     shared = {"id": "shared", "name": "Shared tool", "kind": "plugin", "clients": ["pi", "codex"],
               "score": 5, "tier": "required", "status": "missing", "download_state": "downloaded_not_installed",
               "install_hint": "pi install npm:shared-tool",
@@ -1723,35 +2292,105 @@ def self_test():
 
     with tempfile.TemporaryDirectory(dir=str(APP_DIR)) as temp_root:
         root = Path(temp_root)
-        app = Recommender(home=root / "home", data_dir=root / "private")
-        fake_inventory = {"pi": lambda home: [
-            {"name": "pi-web-access", "kind": "plugin"},
-            {"name": "github.com/example/pi-todo", "kind": "plugin",
-             "source": "~/.pi/agent/git/github.com"},
-        ]}
-        with patch.object(inventory, "detect_clients", return_value=({"pi": True, "codex": True}, {})), \
+        home_root = root / "home"
+        downloads = home_root / "Downloads"
+        downloads.mkdir(parents=True)
+        (downloads / "anthropics-skills-main.zip").write_bytes(b"fixture")
+        app = Recommender(home=home_root, data_dir=root / "private")
+        fake_inventory = {
+            "dsh": lambda home: [
+                {"name": "@anionex/dsh-vision-toolkit", "kind": "plugin"},
+                {"name": "github-plugin", "kind": "plugin"},
+            ],
+            "codex": lambda home: [
+                {"name": "database-toolbox", "kind": "mcp",
+                 "repository": "https://github.com/googleapis/mcp-toolbox-sdk"},
+            ],
+            "pi": lambda home: [
+                {"name": "pi-web-access", "kind": "plugin"},
+                {"name": "toolbox", "kind": "mcp", "command": "npx",
+                 "args": ["-y", "@googleapis/mcp-toolbox-sdk"]},
+                {"name": "locally-installed-custom-plugin", "kind": "plugin",
+                 "source": "~/.pi/agent/settings.json extensions"},
+                {"name": "github.com/example/local-checkout-unique", "kind": "plugin",
+                 "source": "~/.pi/agent/git/github.com"},
+                {"name": "github.com/example/pi-todo", "kind": "plugin",
+                 "source": "~/.pi/agent/git/github.com"},
+            ],
+            "opencode": lambda home: [
+                {"name": "@OpenViking/opencode_plugin@1.2.3", "kind": "plugin"},
+            ],
+            "claude": lambda home: [
+                {"name": "code-review@claude-plugins-official", "kind": "plugin"},
+            ],
+        }
+        detected_fixture_clients = {client: True for client in fake_inventory}
+        with patch.object(inventory, "detect_clients", return_value=(detected_fixture_clients, {})), \
              patch.object(inventory, "dedupe_within_client", side_effect=lambda entries: entries), \
              patch.dict(inventory.COLLECTORS, fake_inventory), \
              patch.object(app, "npm_cache_lookup", side_effect=lambda packages: {
                  package: package == "pi-mcp-adapter" for package in packages}):
             scan_state = app.scan()
-        pi_rows = {normalize_name(r["name"]): r for group in
-                   scan_state["clients"][CLIENT_IDS.index("pi")]["recommendations"].values() for r in group}
+        pi_all_rows = [r for group in scan_state["clients"][CLIENT_IDS.index("pi")]["recommendations"].values()
+                       for r in group]
+        pi_rows = {normalize_name(r["name"]): r for r in pi_all_rows}
+        assert sum(normalize_name(r["name"]) == normalize_name("pi-web-access")
+                   for r in pi_all_rows) == 1
         assert pi_rows["piwebaccess"]["download_state"] == "installed"
+        assert pi_rows["piwebaccess"]["local_source"] == "本地已装"
+        local_only = pi_rows["locallyinstalledcustomplugin"]
+        assert local_only["status"] == "installed"
+        assert local_only["download_state"] == "installed"
+        assert local_only["local_source"] == "本地已装"
+        local_download = pi_rows["githubcomexamplelocalcheckoutunique"]
+        assert local_download["status"] == "missing"
+        assert local_download["download_state"] == "downloaded_not_installed"
+        assert local_download["local_source"] == "本地已下载"
         assert pi_rows["pimcpadapter"]["download_state"] == "downloaded_not_installed"
         assert pi_rows["pimcpextension"]["download_state"] == "not_downloaded"
         assert pi_rows["pitodo"]["status"] == "missing"
         assert pi_rows["pitodo"]["download_state"] == "downloaded_not_installed"
-        assert scan_state["download_state_counts"]["installed"] >= 1
-        assert scan_state["download_state_counts"]["downloaded_not_installed"] >= 1
+        assert pi_rows["mcptoolboxfordatabases"]["status"] == "installed"
+        assert pi_rows["anthropicsskills"]["download_state"] == "downloaded_not_installed"
+        assert scan_state["download_state_counts"]["installed"] == (
+            scan_state["catalog_download_state_counts"]["installed"] +
+            scan_state["local_merge_counts"]["installed"])
+        assert scan_state["download_state_counts"]["downloaded_not_installed"] == (
+            scan_state["catalog_download_state_counts"]["downloaded_not_installed"] +
+            scan_state["local_merge_counts"]["downloaded_not_installed"])
+        assert scan_state["local_merge_counts"]["installed"] == 1
+        assert scan_state["local_merge_counts"]["downloaded_not_installed"] == 1
+        assert scan_state["download_state_counts"]["installed"] >= 6
+        assert scan_state["download_state_counts"]["downloaded_not_installed"] >= 2
         assert scan_state["download_state_counts"]["not_downloaded"] >= 1
         assert scan_state["download_state_counts"]["unknown"] == 0
         assert scan_state["totals"]["unknown"] == 0
+        print("SYNTHETIC_SCAN_OK detected=%d installed_before_merge=%d installed_after_merge=%d local_installed_added=%d downloaded_before_merge=%d downloaded_after_merge=%d local_downloaded_added=%d unknown=%d" % (
+            len(scan_state["detected"]), scan_state["catalog_download_state_counts"]["installed"],
+            scan_state["download_state_counts"]["installed"], scan_state["local_merge_counts"]["installed"],
+            scan_state["catalog_download_state_counts"]["downloaded_not_installed"],
+            scan_state["download_state_counts"]["downloaded_not_installed"],
+            scan_state["local_merge_counts"]["downloaded_not_installed"],
+            scan_state["download_state_counts"]["unknown"]))
         codex_rows = {normalize_name(r["name"]): r for group in
                       scan_state["clients"][CLIENT_IDS.index("codex")]["recommendations"].values()
                       for r in group}
         assert codex_rows["mdxtomgptinstruct"]["status"] == "missing"
         assert codex_rows["mdxtomgptinstruct"]["download_state"] == "not_downloaded"
+        dsh_rows = {normalize_name(r["name"]): r for group in
+                    scan_state["clients"][CLIENT_IDS.index("dsh")]["recommendations"].values() for r in group}
+        opencode_rows = {normalize_name(r["name"]): r for group in
+                         scan_state["clients"][CLIENT_IDS.index("opencode")]["recommendations"].values() for r in group}
+        claude_rows = {normalize_name(r["name"]): r for group in
+                       scan_state["clients"][CLIENT_IDS.index("claude")]["recommendations"].values() for r in group}
+        assert codex_rows["mcptoolboxfordatabases"]["status"] == "installed"
+        assert dsh_rows["anionexdshvisiontoolkit"]["status"] == "installed"
+        assert dsh_rows["githubmcpserver"]["status"] == "installed"
+        assert opencode_rows["openvikingopencodeplugin"]["status"] == "installed"
+        assert claude_rows["codereview"]["status"] == "installed"
+        global_github = next(r for r in scan_state["global_recommendations"]
+                             if r["name"] == "GitHub MCP Server")
+        assert next(x for x in global_github["client_statuses"] if x["client"] == "dsh")["status"] == "installed"
         with patch.object(inventory, "detect_clients", return_value=({"pi": True}, {})), \
              patch.dict(inventory.COLLECTORS, {"pi": lambda home: (_ for _ in ()).throw(OSError("fixture read failure"))}), \
              patch.object(app, "npm_cache_lookup", return_value={}):
@@ -1840,6 +2479,12 @@ def self_test():
         assert installed_plan["items"][0]["download_state"] == "installed" and installed_plan["items"][0]["skip"]
         skipped = app.execute_plan(installed_plan["plan_id"], True, True)
         assert skipped[0]["status"] == "skipped"
+        plan_state["clients"][0]["recommendations"]["plugin"] = [{
+            **planned_rec_pi, "id": "local-download", "origin": "local_inventory",
+            "local_inventory": True, "status": "missing",
+            "download_state": "downloaded_not_installed"}]
+        local_only_plan = app.build_plan([{"client": "pi", "kind": "plugin"}])
+        assert local_only_plan["items"] == []
         assert app.download_state(shared, "pi", "unknown", {})[0] == "unknown"
         assert app.download_state(shared, "zed", "not_applicable", {})[0] == "not_applicable"
 
@@ -1879,13 +2524,15 @@ vm.runInNewContext(source+String.fromCharCode(10)+"globalThis.__test={renderClie
 const sharedPi={id:"shared-pi",name:"Shared tool",kind:"plugin",clients:["pi","codex"],score:5,tier:"required",specificity:"common",status:"missing",download_state:"downloaded_not_installed",details:"shared fixture",source_url:""};
 const sharedCodex={...sharedPi,id:"shared-codex",download_state:"installed"};
 const exclusive={id:"pi-only",name:"Exclusive tool",kind:"plugin",clients:["pi"],score:3,tier:"important",specificity:"exclusive",status:"missing",download_state:"not_downloaded",details:"private fixture",source_url:""};
-context.fixture={detected:["pi","codex"],global_recommendations:[{...sharedPi,client_statuses:[{client:"pi",client_name:"Pi",detected:true,id:"shared-pi",status:"missing",download_state:"downloaded_not_installed"},{client:"codex",client_name:"Codex",detected:true,id:"shared-codex",status:"installed",download_state:"installed"}],status_summary:{installed:1,missing:1,unknown:0,"seed-installed":0},download_state_summary:{installed:1,downloaded_not_installed:1,not_downloaded:0,unknown:0}}],clients:[{id:"pi",name:"Pi",detected:true,config_found:true,binary_found:false,installed_count:0,download_state_counts:{installed:0,downloaded_not_installed:1,not_downloaded:1,unknown:0},recommendations:{plugin:[sharedPi,exclusive],mcp:[],other:[],skill:[]}},{id:"codex",name:"Codex",detected:true,config_found:true,binary_found:false,installed_count:1,download_state_counts:{installed:1,downloaded_not_installed:0,not_downloaded:0,unknown:0},recommendations:{plugin:[sharedCodex],mcp:[],other:[],skill:[]}}]};
+const localInstalled={id:"local-installed",name:"Local installed",kind:"plugin",clients:["pi"],score:0,tier:"optional",specificity:"exclusive",status:"installed",download_state:"installed",details:"local evidence",source_url:"",origin:"local_inventory",local_inventory:true,local_source:"本地已装",local_sources:["~/.pi/agent/settings.json"]};
+const localDownloaded={id:"local-downloaded",name:"Local downloaded",kind:"plugin",clients:["pi"],score:0,tier:"optional",specificity:"exclusive",status:"missing",download_state:"downloaded_not_installed",details:"checkout evidence",source_url:"",origin:"local_inventory",local_inventory:true,local_source:"本地已下载",local_sources:["~/.pi/agent/git/github.com"]};
+context.fixture={detected:["pi","codex"],download_state_counts:{installed:1,downloaded_not_installed:1,not_downloaded:1,unknown:0},global_recommendations:[{...sharedPi,client_statuses:[{client:"pi",client_name:"Pi",detected:true,id:"shared-pi",status:"missing",download_state:"downloaded_not_installed"},{client:"codex",client_name:"Codex",detected:true,id:"shared-codex",status:"installed",download_state:"installed"}],status_summary:{installed:1,missing:1,unknown:0,"seed-installed":0},download_state_summary:{installed:1,downloaded_not_installed:1,not_downloaded:0,unknown:0}}],clients:[{id:"pi",name:"Pi",detected:true,config_found:true,binary_found:false,installed_count:2,download_state_counts:{installed:1,downloaded_not_installed:1,not_downloaded:1,unknown:0},recommendations:{plugin:[sharedPi,exclusive,localInstalled,localDownloaded],mcp:[],other:[],skill:[]}},{id:"codex",name:"Codex",detected:true,config_found:true,binary_found:false,installed_count:1,download_state_counts:{installed:1,downloaded_not_installed:0,not_downloaded:0,unknown:0},recommendations:{plugin:[sharedCodex],mcp:[],other:[],skill:[]}}]};
 vm.runInNewContext("state=fixture;currentClient='global';renderClient();",context);
 const globalHtml=elements.get("clientView").innerHTML;
-if(!globalHtml.includes("Shared tool")||globalHtml.includes("Exclusive tool")||!globalHtml.includes("通用共享")||!globalHtml.includes("单项安装计划")||!globalHtml.includes("Pi：已下载但未安装")||!globalHtml.includes("Codex：已安装"))throw Error("global view or per-client state missing");
+if(!globalHtml.includes("Shared tool")||globalHtml.includes("Exclusive tool")||!globalHtml.includes("通用共享")||!globalHtml.includes("单项安装计划")||!globalHtml.includes("Pi：已下载但未安装")||!globalHtml.includes("Codex：已安装")||!globalHtml.includes("本地已安装 1（逐客户端）"))throw Error("global view or per-client state missing");
 vm.runInNewContext("currentClient='pi';renderClient();",context);
 const clientHtml=elements.get("clientView").innerHTML;
-if(!clientHtml.includes("Exclusive tool")||!clientHtml.includes("客户端专属")||!clientHtml.includes("通用共享")||!clientHtml.includes("本客户端状态：已下载但未安装")||!clientHtml.includes("本客户端状态：未下载"))throw Error("client specificity/status labels missing");
+if(!clientHtml.includes("Exclusive tool")||!clientHtml.includes("客户端专属")||!clientHtml.includes("通用共享")||!clientHtml.includes("本客户端状态：已下载但未安装")||!clientHtml.includes("本客户端状态：未下载")||!clientHtml.includes("本地已装")||!clientHtml.includes("本地已下载")||!clientHtml.includes("~/.pi/agent/settings.json"))throw Error("client specificity/status/local evidence labels missing");
 const all=context.__test.resolveBatchSelection([{global:true,kind:"plugin",name:"Shared tool"},{global:false,client:"pi",kind:"plugin",id:"pi-only",name:"Exclusive tool"}],"global",context.fixture);
 const one=context.__test.resolveBatchSelection([{global:true,kind:"plugin",name:"Shared tool"},{global:false,client:"pi",kind:"plugin",id:"pi-only",name:"Exclusive tool"}],"client:pi",context.fixture);
 const crossClient=context.__test.resolveBatchSelection([{global:false,client:"pi",kind:"plugin",id:"shared-pi",name:"Shared tool"}],"client:codex",context.fixture);
