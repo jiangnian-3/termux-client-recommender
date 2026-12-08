@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 APP_DIR = Path(__file__).resolve().parent
 CATALOG_PATH = APP_DIR / "recommended-list.md"
@@ -56,7 +56,10 @@ DEFAULT_CONFIG = {
     "search_endpoint": "https://mcp.parallel.ai/mcp",
     "search_tool": "web_search",
     "fetch_tool": "web_fetch",
+    "search_api_key": "",
     "llm_backend": "pi",
+    "llm_model": "",
+    "llm_effort": "",
     "pi_command": "pi",
     "dsh_template": "dsh --profile headless {prompt}",
     "codex_template": "codex exec {prompt}",
@@ -214,6 +217,73 @@ def stable_id(name, kind, clients):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
 
 
+def tier_for_score(score):
+    """Stable visible tier mapping: 5 required, 3-4 important, 1-2 optional."""
+    try:
+        score = int(score)
+    except (TypeError, ValueError):
+        score = 3
+    return "required" if score == 5 else "important" if score in (3, 4) else "optional"
+
+
+def specificity_for_clients(clients):
+    unique = list(dict.fromkeys(c for c in clients if c in CLIENT_IDS))
+    return {"specificity": "exclusive" if len(unique) == 1 else "common",
+            "specific_client": unique[0] if len(unique) == 1 else None}
+
+
+def global_recommendations(client_rows, combined, detected):
+    """Aggregate only shared entries, deduplicated by normalized name and category."""
+    by_key = {}
+    for rec in combined:
+        clients = list(dict.fromkeys(c for c in rec.get("clients", []) if c in CLIENT_IDS))
+        if len(clients) < 2:
+            continue
+        key = (normalize_name(rec.get("name")), rec.get("kind"))
+        if not key[0] or key[1] not in KINDS:
+            continue
+        if key not in by_key:
+            by_key[key] = {**rec, "clients": clients, "tier": tier_for_score(rec.get("score")),
+                           **specificity_for_clients(clients)}
+        else:
+            row = by_key[key]
+            row["clients"] = list(dict.fromkeys(row["clients"] + clients))
+            if int(rec.get("score", 0)) > int(row.get("score", 0)):
+                row["score"] = rec["score"]
+                row["tier"] = tier_for_score(rec["score"])
+    clients_by_id = {c["id"]: c for c in client_rows}
+    rows = []
+    for row in by_key.values():
+        statuses = []
+        for client in row["clients"]:
+            state = clients_by_id.get(client)
+            entries = state["recommendations"].get(row["kind"], []) if state else []
+            match = next((e for e in entries if normalize_name(e["name"]) ==
+                          normalize_name(row["name"])), None)
+            statuses.append({"client": client, "client_name": CLIENT_NAMES[client],
+                             "detected": client in detected, "id": match["id"] if match else None,
+                             "status": match["status"] if match else "unknown",
+                             "download_state": match.get("download_state", "unknown") if match else "unknown",
+                             "download_note": match.get("download_note", "") if match else "No detected status"})
+        counts = {name: 0 for name in ("installed", "seed-installed", "missing", "unknown")}
+        download_counts = {name: 0 for name in ("installed", "downloaded_not_installed",
+                                                "not_downloaded", "unknown")}
+        for item in statuses:
+            if item["detected"]:
+                counts[item["status"]] = counts.get(item["status"], 0) + 1
+                download_counts[item["download_state"]] = download_counts.get(item["download_state"], 0) + 1
+        row["client_statuses"] = statuses
+        row["status_summary"] = counts
+        row["download_state_summary"] = download_counts
+        rows.append(row)
+    return sorted(rows, key=lambda x: ({"required": 0, "important": 1, "optional": 2}.get(x["tier"], 1),
+                                       -int(x.get("score", 0)), x["name"].lower()))
+
+
+def tier_label(tier):
+    return {"required": "必备", "important": "重要", "optional": "可选"}.get(tier, "重要")
+
+
 def parse_catalog(path=CATALOG_PATH):
     if not path.is_file():
         return []
@@ -263,7 +333,8 @@ def parse_catalog(path=CATALOG_PATH):
         detail = re.sub(r"\s*链接\s*[:：]\s*https?://\S+.*$", "", details).strip()
         entry = {
             "id": stable_id(name, kind, clients), "name": name, "kind": kind,
-            "clients": clients, "score": score, "details": detail[:1000],
+            "clients": clients, "score": score, "tier": tier_for_score(score),
+            **specificity_for_clients(clients), "details": detail[:1000],
             "source_url": parse_source_url(details),
             "install_hint": parse_install_hint(details), "origin": "seed",
             "seed_installed": "已装" in meta or "已装：" in details or "已部署" in details,
@@ -294,6 +365,8 @@ def load_extra_recommendations(path):
         if not clients or not isinstance(item.get("score"), int) or not 1 <= item["score"] <= 5:
             continue
         item["clients"] = clients
+        item["tier"] = tier_for_score(item["score"])
+        item.update(specificity_for_clients(clients))
         item["details"] = safe_text(item.get("details", ""), 500)
         try:
             item["source_url"] = clean_endpoint(item.get("source_url", ""), allow_query=True)
@@ -387,36 +460,54 @@ class Recommender:
             config["search_endpoint"] = clean_endpoint(config["search_endpoint"])
         except ValueError:
             config["search_endpoint"] = DEFAULT_CONFIG["search_endpoint"]
+        for secret_name in ("remote_api_key", "search_api_key"):
+            if any(ord(c) < 32 or ord(c) == 127 for c in str(config.get(secret_name, ""))):
+                config[secret_name] = ""
+        if config.get("llm_model") and not re.fullmatch(r"[A-Za-z0-9_.@:/+-]{1,200}", config["llm_model"]):
+            config["llm_model"] = ""
+        if config.get("llm_effort") not in ("", "off", "minimal", "low", "medium", "high", "xhigh", "max"):
+            config["llm_effort"] = ""
         return config
 
     def safe_config(self):
-        safe = {k: self.config.get(k, "") for k in DEFAULT_CONFIG if k != "remote_api_key"}
+        safe = {k: self.config.get(k, "") for k in DEFAULT_CONFIG
+                if k not in ("remote_api_key", "search_api_key")}
         safe["has_remote_api_key"] = bool(self.config.get("remote_api_key"))
+        safe["has_search_api_key"] = bool(self.config.get("search_api_key"))
         return safe
 
     def save_config(self, incoming):
-        allowed = set(DEFAULT_CONFIG) | {"clear_remote_api_key"}
+        allowed = set(DEFAULT_CONFIG) | {"clear_remote_api_key", "clear_search_api_key"}
         for key in incoming:
             if key not in allowed:
                 raise ValueError("Unknown config field")
         updated = dict(self.config)
-        if "clear_remote_api_key" in incoming:
-            if not isinstance(incoming["clear_remote_api_key"], bool):
-                raise ValueError("clear_remote_api_key must be a boolean")
-            if incoming["clear_remote_api_key"]:
-                updated["remote_api_key"] = ""
+        for key in ("clear_remote_api_key", "clear_search_api_key"):
+            if key in incoming:
+                if not isinstance(incoming[key], bool):
+                    raise ValueError(key + " must be a boolean")
+                if incoming[key]:
+                    updated[key.removeprefix("clear_")] = ""
         for key, value in incoming.items():
-            if key == "clear_remote_api_key":
+            if key in ("clear_remote_api_key", "clear_search_api_key"):
                 continue
             if not isinstance(value, str) or len(value) > 1200:
                 raise ValueError("Configuration values must be short text")
+            if key in ("remote_api_key", "search_api_key") and value == "":
+                continue  # Blank secret fields retain the currently stored value.
             updated[key] = value.strip()
         updated["search_endpoint"] = clean_endpoint(updated["search_endpoint"])
         updated["remote_endpoint"] = clean_endpoint(updated["remote_endpoint"], allow_empty=True)
-        if "\r" in updated["remote_api_key"] or "\n" in updated["remote_api_key"]:
-            raise ValueError("API key must be a single line")
+        for secret_name in ("remote_api_key", "search_api_key"):
+            if any(ord(c) < 32 or ord(c) == 127 for c in updated[secret_name]):
+                raise ValueError("API keys must be single-line text without control characters")
         if updated["llm_backend"] not in ("pi", "dsh", "codex", "remote"):
             raise ValueError("Unsupported LLM backend")
+        if updated["llm_model"] and not re.fullmatch(r"[A-Za-z0-9_.@:/+-]{1,200}", updated["llm_model"]):
+            raise ValueError("Model name must be a single safe argument")
+        if updated["llm_effort"] and updated["llm_effort"] not in (
+                "off", "minimal", "low", "medium", "high", "xhigh", "max"):
+            raise ValueError("Unsupported reasoning effort")
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", updated["search_tool"]):
             raise ValueError("Invalid search tool name")
         if updated["fetch_tool"] and not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", updated["fetch_tool"]):
@@ -432,6 +523,12 @@ class Recommender:
             parsed_template = shlex.split(template)
             if parsed_template.count("{prompt}") != 1:
                 raise ValueError("The {prompt} placeholder must be one complete argument")
+            if any(x not in ("{prompt}", "{model}", "{effort}") and
+                   re.search(r"\{[^{}]+\}", x) for x in parsed_template):
+                raise ValueError("Unknown LLM template placeholder")
+            if template_key == "dsh_template" and any(
+                    parsed_template.count(token) > 1 for token in ("{model}", "{effort}")):
+                raise ValueError("DSH model/effort placeholders may appear at most once")
         if updated["llm_backend"] == "remote":
             if not updated["remote_endpoint"] or not updated["remote_model"] or not updated["remote_api_key"]:
                 raise ValueError("Remote LLM needs an HTTPS endpoint, model name, and local API key")
@@ -515,8 +612,12 @@ class Recommender:
         catalog = parse_catalog()
         extras = load_extra_recommendations(self.extra_path)
         combined = catalog + extras
+        package_specs = sorted({self.package_spec_for(rec, "pi") for rec in combined} - {""}) if "pi" in detected else []
+        cache_results = self.npm_cache_lookup(package_specs)
         clients = []
         totals = {"installed": 0, "seeded": 0, "missing": 0, "unknown": 0}
+        download_totals = {"installed": 0, "downloaded_not_installed": 0,
+                           "not_downloaded": 0, "unknown": 0}
         for client in CLIENT_IDS:
             groups = {kind: [] for kind in KINDS}
             seen = set()
@@ -542,18 +643,32 @@ class Recommender:
                 else:
                     status = "unknown"
                     totals["unknown"] += 1
-                groups[rec["kind"]].append({**rec, "status": status})
+                download_state, download_note = self.download_state(rec, client, status, cache_results)
+                if client in detected:
+                    download_totals[download_state] += 1
+                groups[rec["kind"]].append({**rec, "tier": rec.get("tier", tier_for_score(rec["score"])),
+                                             **specificity_for_clients(rec.get("clients", [])),
+                                             "status": status, "download_state": download_state,
+                                             "download_note": download_note})
             for kind in KINDS:
                 groups[kind].sort(key=lambda x: (-int(x.get("score", 0)), x["name"].lower()))
+            client_download_counts = {name: sum(1 for group in groups.values() for item in group
+                                                 if item["download_state"] == name)
+                                      for name in ("installed", "downloaded_not_installed",
+                                                   "not_downloaded", "unknown")}
             clients.append({
                 "id": client, "name": CLIENT_NAMES[client],
                 "detected": client in detected,
                 "binary_found": bool(detection_info.get(client, {}).get("binary_found")),
                 "config_found": bool(detection_info.get(client, {}).get("config_paths")),
                 "recommendations": groups,
+                "download_state_counts": client_download_counts,
                 "installed_count": sum(1 for e in installed[client]),
             })
-        self._last_scan = {"clients": clients, "detected": detected, "totals": totals}
+        common = global_recommendations(clients, combined, detected)
+        self._last_scan = {"clients": clients, "detected": detected, "totals": totals,
+                           "download_state_counts": download_totals,
+                           "global_recommendations": common}
         return self._last_scan
 
     def install_argv(self, rec, client):
@@ -593,6 +708,85 @@ class Recommender:
                         "--scope", "user", "--yes"]
         return None
 
+    def npm_cache_lookup(self, package_specs):
+        """Inspect npm's local cache once for a set of package specs (no network)."""
+        specs = sorted(set(x for x in package_specs if x))
+        if not specs:
+            return {}
+        npm = shutil.which("npm")
+        if not npm:
+            return {spec: None for spec in specs}
+        found = {spec: False for spec in specs}
+        try:
+            # Keep argv below typical exec limits while avoiding one npm startup per item.
+            for start in range(0, len(specs), 40):
+                batch = specs[start:start + 40]
+                proc = subprocess.run([npm, "cache", "ls", *batch], cwd=str(self.home),
+                                      capture_output=True, text=True, timeout=30, check=False,
+                                      stdin=subprocess.DEVNULL)
+                if proc.returncode != 0:
+                    for spec in batch:
+                        found[spec] = None
+                    continue
+                for line in proc.stdout.splitlines():
+                    decoded = unquote(line).lower()
+                    marker = "registry.npmjs.org/"
+                    if marker not in decoded:
+                        continue
+                    path = decoded.split(marker, 1)[1]
+                    for spec in batch:
+                        package = spec.split("@", 1)[0] if not spec.startswith("@") else spec
+                        if package.startswith("npm:"):
+                            package = package[4:]
+                        if package.startswith("@") and "/" in package:
+                            version_at = package.find("@", package.find("/") + 1)
+                            if version_at >= 0:
+                                package = package[:version_at]
+                        package = package.lower()
+                        if path.startswith(package):
+                            suffix = path[len(package):]
+                            if suffix.startswith("/-/") and suffix.lower().endswith((".tgz", ".tar.gz")):
+                                found[spec] = True
+        except (OSError, subprocess.TimeoutExpired):
+            return {spec: None for spec in specs}
+        return found
+
+    def npm_cache_contains(self, package_spec):
+        """Compatibility helper returning exact local npm tarball evidence."""
+        return self.npm_cache_lookup([package_spec]).get(package_spec)
+
+    def package_spec_for(self, rec, client):
+        if client != "pi":
+            return ""
+        try:
+            tokens = shlex.split(rec.get("install_hint", "").strip().strip("`"))
+        except ValueError:
+            return ""
+        if len(tokens) < 3 or tokens[:2] != ["pi", "install"]:
+            return ""
+        target = tokens[2]
+        if target.startswith("npm:"):
+            target = target[4:]
+        return target if re.fullmatch(r"(?:@[A-Za-z0-9_.-]+/)?[A-Za-z0-9_.-]+(?:@[A-Za-z0-9_.+-]+)?", target) else ""
+
+    def download_state(self, rec, client, status, cache_results):
+        if status == "installed":
+            return "installed", "盘点扫描已确认安装；将跳过。"
+        if status == "seed-installed":
+            return "unknown", "种子清单曾标注已装但盘点器未确认；为避免重复安装，不会自动执行。"
+        if status != "missing":
+            return "unknown", "本客户端未被检测到或状态不明确；不推断下载状态。"
+        package = self.package_spec_for(rec, client)
+        if package:
+            if package not in cache_results:
+                cache_results[package] = self.npm_cache_contains(package)
+            cached = cache_results[package]
+            if cached is True:
+                return "downloaded_not_installed", "本机 npm 缓存有匹配记录；此安装器未验证支持离线/本地包安装，仍可能联网或再次下载。"
+            if cached is False:
+                return "not_downloaded", "本机 npm 缓存未发现该包；自动安装可能需要联网下载。"
+        return "unknown", "没有可靠的本地下载证据；安装器可能联网，不承诺离线或复用缓存。"
+
     def build_plan(self, scopes, selected=None):
         if not isinstance(scopes, list) or not scopes or len(scopes) > 80:
             raise ValueError("Choose one or more client/category groups")
@@ -611,6 +805,7 @@ class Recommender:
         state = self.scan()
         lookup = {c["id"]: c for c in state["clients"]}
         planned = []
+        cache_results = {}
         for scope in scopes:
             if not isinstance(scope, dict):
                 continue
@@ -619,11 +814,15 @@ class Recommender:
             if client not in CLIENT_IDS or kind not in KINDS:
                 raise ValueError("Invalid install scope")
             for rec in lookup[client]["recommendations"][kind]:
-                if rec["status"] != "missing":
+                wanted = selected_by_scope is not None and rec["id"] in selected_by_scope.get((client, kind), set())
+                if selected_by_scope is None and rec["status"] != "missing":
                     continue
-                if selected_by_scope is not None and rec["id"] not in selected_by_scope.get((client, kind), set()):
+                if selected_by_scope is not None and not wanted:
                     continue
-                argv = self.install_argv(rec, client)
+                download_state, download_note = self.download_state(
+                    rec, client, rec["status"], cache_results)
+                argv = self.install_argv(rec, client) if rec["status"] == "missing" else None
+                skip = rec["status"] in ("installed", "seed-installed", "unknown")
                 manual_hint = rec.get("install_hint", "")
                 if not argv and client == "codex" and rec["kind"] == "plugin":
                     manual_hint = "Open the Codex CLI plugin directory with `codex /plugins`, inspect the marketplace entry, then install there."
@@ -637,8 +836,10 @@ class Recommender:
                     manual_hint = "Install the skill with the client's documented skill workflow; no filesystem write is guessed automatically."
                 planned.append({"id": rec["id"], "client": client, "client_name": CLIENT_NAMES[client],
                                 "kind": kind, "kind_label": KIND_LABEL[kind], "name": rec["name"],
-                                "score": rec["score"], "source_url": rec.get("source_url", ""),
-                                "argv": argv, "automatic": bool(argv),
+                                "score": rec["score"], "tier": rec.get("tier", tier_for_score(rec["score"])),
+                                "source_url": rec.get("source_url", ""),
+                                "download_state": download_state, "download_note": download_note,
+                                "skip": skip, "argv": argv, "automatic": bool(argv) and not skip,
                                 "manual_hint": manual_hint if not argv else ""})
         # Deduplicate shared recommendations requested via overlapping scopes.
         unique, seen = [], set()
@@ -654,7 +855,8 @@ class Recommender:
                            if time.time() - v["created"] < 900}
         return {"plan_id": plan_id, "items": unique,
                 "automatic_count": sum(bool(x["automatic"]) for x in unique),
-                "manual_count": sum(not x["automatic"] for x in unique)}
+                "manual_count": sum(not x["automatic"] and not x.get("skip") for x in unique),
+                "skipped_count": sum(bool(x.get("skip")) for x in unique)}
 
     def execute_plan(self, plan_id, confirmed, risk_ack):
         if not confirmed or not risk_ack:
@@ -665,6 +867,10 @@ class Recommender:
             raise ValueError("Install plan expired; create it again")
         results = []
         for item in plan["items"]:
+            if item.get("skip"):
+                results.append({"name": item["name"], "client": item["client_name"],
+                                "status": "skipped", "message": item.get("download_note", "Already installed")})
+                continue
             argv = item.get("argv")
             if not argv:
                 self.log("manual_required", client=item["client"], item=item["name"],
@@ -716,6 +922,9 @@ class Recommender:
                    "MCP-Protocol-Version": "2025-03-26"}
         if session_id:
             headers["Mcp-Session-Id"] = session_id
+        search_key = self.config.get("search_api_key", "")
+        if search_key:
+            headers["Authorization"] = "Bearer " + search_key
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         try:
             import requests  # Optional transport; the application itself has no dependency.
@@ -732,7 +941,13 @@ class Recommender:
                    "--dump-header", "-", "--write-out", "\nTCR_HTTP_STATUS:%{http_code}", url]
             if session_id:
                 cmd[-1:-1] = ["--header", "Mcp-Session-Id: " + session_id]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=100, check=False)
+            curl_config = ""
+            if search_key:
+                escaped_key = search_key.replace("\\", "\\\\").replace('"', '\\"')
+                curl_config = 'header = "Authorization: Bearer ' + escaped_key + '"\n'
+                cmd[-1:-1] = ["--config", "-"]
+            proc = subprocess.run(cmd, input=curl_config, capture_output=True, text=True,
+                                  timeout=100, check=False)
             if proc.returncode:
                 raise RuntimeError("Search transport failed; inspect the local network and endpoint")
             raw_output, marker, status_text = proc.stdout.rpartition("\nTCR_HTTP_STATUS:")
@@ -816,24 +1031,49 @@ class Recommender:
                 fetched.append({"url": url, "text": mcp_result_text(result)[:5000]})
         return {"search": results, "fetch": fetched}
 
-    def llm(self, prompt):
+    def llm_argv(self, prompt):
+        """Build argument vectors without shell parsing of model, effort, or prompt values."""
         backend = self.config["llm_backend"]
+        model, effort = self.config.get("llm_model", ""), self.config.get("llm_effort", "")
         if backend == "pi":
             cmd = self.config.get("pi_command", "pi")
             if not re.fullmatch(r"[A-Za-z0-9_./+-]{1,200}", cmd):
                 raise RuntimeError("Invalid local Pi executable name")
-            argv = [cmd, "-p", "--", prompt]
-            proc = subprocess.run(argv, cwd=str(self.home), capture_output=True,
-                                  text=True, timeout=300, check=False, stdin=subprocess.DEVNULL)
-            if proc.returncode:
-                raise RuntimeError("Local LLM command failed; no automatic retry was made")
-            return proc.stdout[:30000]
+            argv = [cmd]
+            if model:
+                argv.extend(["--model", model])
+            if effort:
+                argv.extend(["--thinking", effort])
+            return argv + ["-p", "--", prompt]
         if backend in ("dsh", "codex"):
             template = self.config[backend + "_template"]
             parts = shlex.split(template)
-            if not parts or parts.count("{prompt}") != 1 or not re.fullmatch(r"[A-Za-z0-9_./+-]{1,200}", parts[0]):
+            if not parts or parts.count("{prompt}") != 1 or not re.fullmatch(
+                    r"[A-Za-z0-9_./+-]{1,200}", parts[0]):
                 raise RuntimeError("Invalid local LLM command template")
+            if backend == "dsh":
+                if model and "{model}" not in parts:
+                    raise RuntimeError("DSH has no verified headless model flag; add a {model} argument to the DSH template")
+                if effort and "{effort}" not in parts:
+                    raise RuntimeError("DSH has no verified headless effort flag; add an {effort} argument to the DSH template")
+                values = {"{prompt}": prompt, "{model}": model, "{effort}": effort}
+                return [values[x] if x in values else x for x in parts
+                        if x not in ("{model}", "{effort}") or values[x]]
+            prompt_at = parts.index("{prompt}")
             argv = [prompt if x == "{prompt}" else x for x in parts]
+            overrides = []
+            if model:
+                overrides.extend(["--model", model])
+            if effort:
+                overrides.extend(["-c", "model_reasoning_effort=" + effort])
+            argv[prompt_at:prompt_at] = overrides
+            return argv
+        raise RuntimeError("This backend does not use a local command vector")
+
+    def llm(self, prompt):
+        backend = self.config["llm_backend"]
+        if backend in ("pi", "dsh", "codex"):
+            argv = self.llm_argv(prompt)
             proc = subprocess.run(argv, cwd=str(self.home), capture_output=True,
                                   text=True, timeout=300, check=False, stdin=subprocess.DEVNULL)
             if proc.returncode:
@@ -981,7 +1221,9 @@ class Recommender:
     def public_state(self):
         state = self.scan()
         return {"clients": state["clients"], "detected": state["detected"],
-                "totals": state["totals"], "config": self.safe_config(),
+                "totals": state["totals"], "download_state_counts": state.get("download_state_counts", {}),
+                "global_recommendations": state.get("global_recommendations", []),
+                "config": self.safe_config(),
                 "catalog_count": sum(sum(len(rows) for rows in c["recommendations"].values())
                                      for c in state["clients"])}
 
@@ -1141,7 +1383,8 @@ def validate_suggestions(items, state, existing, evidence_urls=None):
             continue
         summary = safe_text(item.get("summary", ""), 500)
         accepted.append({"id": stable_id(name, kind, clients), "name": name, "kind": kind,
-                         "clients": clients, "score": score, "details": summary,
+                         "clients": clients, "score": score, "tier": tier_for_score(score),
+                         **specificity_for_clients(clients), "details": summary,
                          "source_url": source_url, "install_hint": "", "origin": "search"})
         existing_keys.add(key)
     return accepted
@@ -1151,32 +1394,43 @@ HTML_PAGE = r'''<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Termux 客户端推荐器</title>
 <style>
 :root{color-scheme:dark;--bg:#10151d;--panel:#1a2330;--line:#304052;--text:#edf2f8;--muted:#a5b3c3;--green:#65d69a;--orange:#ffbe6b;--red:#ff8585;--blue:#7eb8ff}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,sans-serif}header{position:sticky;top:0;background:#121a24f5;border-bottom:1px solid var(--line);padding:12px 16px;z-index:3}main{max-width:1100px;margin:auto;padding:16px}h1{font-size:20px;margin:0 0 8px}h2{font-size:18px;margin:0 0 10px}h3{font-size:16px;margin:0}.bar,.row,.tabs,.actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.bar{justify-content:space-between}.tabs{margin:12px 0;overflow:auto}.tab{white-space:nowrap}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin:12px 0}.card,.section,.plan,.config,.logs,.clientbox{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px;margin:10px 0}.card b{display:block;font-size:20px}.muted{color:var(--muted);font-size:13px}.status{padding:3px 8px;border-radius:20px;font-size:12px;border:1px solid var(--line)}.ok{color:var(--green)}.warn{color:var(--orange)}.bad{color:var(--red)}button{background:#294463;color:white;border:1px solid #426585;border-radius:9px;padding:9px 12px;font-size:14px;cursor:pointer}button.secondary{background:#27313d;border-color:#465565}button.danger{background:#673434;border-color:#9b5555}button:disabled{opacity:.55}.item{border-top:1px solid var(--line);padding:10px 0}.item:first-of-type{border-top:0}.itemtitle{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}.score{color:#ffd479;white-space:nowrap}a{color:var(--blue);overflow-wrap:anywhere}input,select{background:#101720;color:var(--text);border:1px solid #435265;border-radius:7px;padding:8px;max-width:100%}label{display:block;margin:7px 0}.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px}.hidden{display:none}.notice{padding:9px;border-left:3px solid var(--orange);background:#29251d;margin:8px 0}.logrow{border-top:1px solid var(--line);padding:8px 0;font-size:13px;overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;color:#cfdae5}.selection{display:flex;gap:7px;align-items:center}.footer{margin:20px 0;color:var(--muted);font-size:12px}@media(max-width:600px){main{padding:10px}header{padding:10px}button{padding:8px 10px}.itemtitle{display:block}}
-</style></head><body><header><div class="bar"><h1>Termux 客户端推荐器</h1><div class="actions"><button id="scanBtn">查验 / 刷新</button><button id="searchBtn">搜索 / 更新推荐</button><button id="selectedBtn" class="secondary" disabled>安装所选项</button><button id="globalBtn" class="secondary">全局一键安装</button></div></div><div id="status" class="muted">正在读取本机客户端配置（只读）…</div></header>
-<main><div class="grid" id="stats"></div><section class="config"><div class="bar"><h2>搜索与 LLM 配置</h2><button id="cfgToggle" class="secondary">显示 / 隐藏</button></div><div id="cfgBody" class="hidden"><p class="muted">仅在点击搜索或修复后发起真实请求；扫描本身不联网。远端凭证只保存在本机私有配置中，不显示、不记录。</p><div class="two">
-<label>搜索 MCP endpoint<input id="search_endpoint" autocomplete="off"></label><label>搜索工具名<input id="search_tool"></label><label>抓取工具名<input id="fetch_tool"></label><label>LLM 后端<select id="llm_backend"><option value="pi">本机 Pi（默认）</option><option value="dsh">本机 DSH 命令模板</option><option value="codex">本机 Codex 命令模板</option><option value="remote">远端兼容聊天 API</option></select></label><label>Pi 命令<input id="pi_command"></label><label>DSH 模板（需保留 {prompt}）<input id="dsh_template"></label><label>Codex 模板（需保留 {prompt}）<input id="codex_template"></label><label>DSH profile<input id="dsh_profile"></label><label>远端 endpoint<input id="remote_endpoint" autocomplete="off"></label><label>远端模型名<input id="remote_model" autocomplete="off"></label><label>远端 API key（留空不改）<input id="remote_api_key" type="password" autocomplete="new-password"></label><label><input id="clearRemoteKey" type="checkbox">清除本机保存的远端 key</label></div><button id="saveCfg">保存配置</button></div></section>
-<div class="tabs" id="clientTabs"></div><div id="clientView"></div><section class="plan hidden" id="planBox"><div class="bar"><h2>安装前确认清单</h2><button id="closePlan" class="secondary">关闭</button></div><div class="notice">只会运行下方逐项列明且标为“可自动”的命令。第三方安装包可能执行其维护者代码。未列为可自动的项目只记录为需手动安装，不会猜测命令。</div><div id="planItems"></div><label><input type="checkbox" id="riskAck"> 我已审阅安装清单与来源，理解第三方包会在本机执行代码。</label><div class="actions"><button id="confirmInstall" class="danger">确认并执行清单</button></div></section>
+
+:root{--bg:#0b1118;--panel:#121c27;--panel2:#172331;--line:#273848;--text:#edf4fa;--muted:#94a8b8;--green:#7fe0ac;--orange:#ffd084;--red:#ff8c96;--blue:#88c8ff;--accent:#5bc59a}body{background:radial-gradient(1000px 500px at 85% -20%,#183044 0%,transparent 68%),var(--bg);letter-spacing:.01em}header{background:#0c141def;backdrop-filter:blur(16px);padding:14px max(14px,calc((100vw - 1120px)/2))}main{max-width:1120px;padding:18px 16px 40px}h1{font-size:21px;letter-spacing:-.02em}h2{font-size:16px;letter-spacing:-.01em}.card,.section,.plan,.config,.logs,.clientbox{background:linear-gradient(145deg,#152230,#111a24);border-color:var(--line);border-radius:16px;padding:16px;box-shadow:0 8px 28px #0002}.grid{gap:10px}.card b{font-size:22px}.tabs{display:flex;gap:7px;margin:12px 0;padding:4px 0;overflow-x:auto;scrollbar-width:thin}.tab{border-radius:999px}.tab.active{background:var(--accent);border-color:var(--accent);color:#07150f;font-weight:700}.filters{display:grid;grid-template-columns:minmax(180px,2fr) repeat(3,minmax(120px,1fr));gap:8px;align-items:end;padding:12px;border:1px solid var(--line);border-radius:14px;background:#101923}.filters label{margin:0;font-size:12px;color:var(--muted)}.filters input,.filters select,.two input,.two select{display:block;width:100%;margin-top:5px}.itemtitle{gap:12px}.itemtitle strong{font-size:16px;overflow-wrap:anywhere}.selection{flex-wrap:wrap}.score{font-size:12px}.status{display:inline-flex;align-items:center;margin:3px 3px 3px 0;background:#182431}.tier-required{color:#ffbd8a;border-color:#81543e}.tier-important{color:#92caff;border-color:#456986}.tier-optional{color:#c2a9ff;border-color:#65518a}.scope-exclusive{color:#ffc28a;border-color:#8b5937}.scope-common{color:#8be1b2;border-color:#3f7659}.install-row{display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin-top:10px}.install-row select{min-width:160px}.clientbox{border-color:#35516a}.section{margin-top:14px}.config{margin-top:14px}.logs{margin-top:18px}.notice{border-radius:9px}.footer{line-height:1.8}.filtered-out{display:none!important}button{transition:transform .12s ease,filter .12s ease}button:hover:not(:disabled){filter:brightness(1.14);transform:translateY(-1px)}input,select{min-width:0}pre{border:1px solid #293b4c;border-radius:9px;padding:10px;background:#0c141c}.item-meta{display:flex;gap:5px;flex-wrap:wrap;margin:6px 0}.summary{line-height:1.8}.no-results{padding:18px;color:var(--muted)}@media(max-width:700px){header{padding:10px 12px}.bar{align-items:flex-start}.actions{width:100%}.actions button{flex:1 1 auto}.actions select{flex:1 1 100%;max-width:none}.filters{grid-template-columns:1fr 1fr}.filters label:first-child{grid-column:1/-1}.tabs{margin:8px 0}.card,.section,.plan,.config,.logs,.clientbox{padding:13px}.itemtitle{display:block}.score{display:inline-block;margin-top:5px}.install-row select{flex:1 1 100%}.install-row button{width:100%}}
+</style></head><body><header><div class="bar"><h1>Termux 客户端推荐器</h1><div class="actions"><button id="scanBtn">查验 / 刷新</button><button id="searchBtn">搜索 / 更新推荐</button><button id="selectedBtn" class="secondary" disabled>安装所选项</button><select id="batchTarget" aria-label="批量安装目标"><option value="global">全局：所有适用客户端</option></select><button id="globalBtn" class="secondary">全局一键安装</button></div></div><div id="status" class="muted">正在读取本机客户端配置（只读）…</div></header>
+<main><div class="grid" id="stats"></div><section class="config"><div class="bar"><h2>搜索与 LLM 配置</h2><button id="cfgToggle" class="secondary">显示 / 隐藏</button></div><div id="cfgBody" class="hidden"><p class="muted">搜索/修复只在你主动点击后联网。MCP 与远端 key 仅存在本机私有配置中，密码字段永不回显；留空保留原值，可用清除框删除。本机模型/推理强度留空时继承选中客户端自身配置。Pi 使用 --model / --thinking，Codex 使用 --model / model_reasoning_effort；DSH headless 无通用覆盖 flag，只有模板显式含 {model}/{effort} 才会作为安全的独立 argv 参数传入。</p><div class="two">
+<label>搜索 MCP endpoint<input id="search_endpoint" autocomplete="off"></label><label>搜索工具名<input id="search_tool"></label><label>抓取工具名<input id="fetch_tool"></label><label>搜索 MCP key（密码；留空不改）<input id="search_api_key" type="password" autocomplete="new-password"></label><label><input id="clearSearchKey" type="checkbox">清除本机保存的搜索 MCP key</label><label>LLM 后端<select id="llm_backend"><option value="pi">本机 Pi（默认）</option><option value="dsh">本机 DSH 命令模板</option><option value="codex">本机 Codex 命令模板</option><option value="remote">远端兼容聊天 API</option></select></label><label>本机模型（留空继承所选客户端配置）<input id="llm_model" autocomplete="off"></label><label>推理强度（留空继承；off / low / medium / high / max 等）<input id="llm_effort" autocomplete="off"></label><label>Pi 命令<input id="pi_command"></label><label>DSH 模板（可用 {prompt}；覆盖模型/强度时须包含独立参数 {model}/{effort}）<input id="dsh_template"></label><label>Codex 模板（需保留 {prompt}）<input id="codex_template"></label><label>DSH profile<input id="dsh_profile"></label><label>远端 endpoint<input id="remote_endpoint" autocomplete="off"></label><label>远端模型名<input id="remote_model" autocomplete="off"></label><label>远端 API key（留空不改）<input id="remote_api_key" type="password" autocomplete="new-password"></label><label><input id="clearRemoteKey" type="checkbox">清除本机保存的远端 key</label></div><button id="saveCfg">保存配置</button></div></section>
+<div class="tabs" id="clientTabs"></div><div class="filters" id="filters"><label>搜索推荐<input id="filterSearch" type="search" placeholder="名称、简介或客户端"></label><label>重要程度<select id="tierFilter"><option value="all">全部等级</option><option value="required">必备</option><option value="important">重要</option><option value="optional">可选</option></select></label><label>类别<select id="kindFilter"><option value="all">全部类别</option><option value="plugin">插件</option><option value="mcp">MCP 工具</option><option value="skill">skill</option><option value="other">其它</option></select></label><label>状态<select id="statusFilter"><option value="all">全部状态</option><option value="installed">已安装</option><option value="downloaded_not_installed">已下载但未安装</option><option value="not_downloaded">未下载</option><option value="unknown">未知</option></select></label></div><div id="clientView"></div><section class="plan hidden" id="planBox"><div class="bar"><h2>安装前确认清单</h2><button id="closePlan" class="secondary">关闭</button></div><div class="notice">只会运行下方逐项列明且标为“可自动”的命令。第三方安装包可能执行其维护者代码。未列为可自动的项目只记录为需手动安装，不会猜测命令。</div><div id="planItems"></div><label><input type="checkbox" id="riskAck"> 我已审阅安装清单与来源，理解第三方包会在本机执行代码。</label><div class="actions"><button id="confirmInstall" class="danger">确认并执行清单</button></div></section>
 <section class="logs"><div class="bar"><h2>安装 / 修复日志（保留最近 7 天）</h2><div><button id="repairBtn" class="secondary">LLM 修复最近一次安装错误</button><button id="logsBtn" class="secondary">刷新日志</button></div></div><div id="logView" class="muted">日志会在本机保留最近 7 天。</div><div id="repairView"></div></section><div class="footer">仅监听本机回环地址。查验为只读；安装、搜索和修复只会在你点击对应确认按钮后运行。</div></main>
 <script>
-const TOKEN=__TOKEN__,KIND_LABEL=Object.freeze(__KIND_LABELS__);let state=null,currentClient=null,currentPlan=null,planReady=false,busy=false;
+const TOKEN=__TOKEN__,KIND_LABEL=Object.freeze(__KIND_LABELS__),KINDS=Object.keys(KIND_LABEL);let state=null,currentClient=null,currentPlan=null,planReady=false,busy=false;
 const $=id=>document.getElementById(id);function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 async function api(path,body){const opt={method:body===undefined?'GET':'POST',headers:{'X-TCR-Token':TOKEN}};if(body!==undefined){opt.headers['Content-Type']='application/json';opt.body=JSON.stringify(body)}const r=await fetch(path,opt);let d={};try{d=await r.json()}catch{}if(!r.ok)throw Error(d.error||('HTTP '+r.status));return d}
 function setStatus(text,kind=''){ $('status').textContent=text;$('status').className='muted '+kind }
 function setBusy(v){busy=v;const hasSelected=selectedItems().length>0;document.querySelectorAll('button').forEach(b=>b.disabled=v||(b.id==='confirmInstall'&&!planReady)||(b.id==='selectedBtn'&&!hasSelected))}
-function showStats(){const t=state.totals;$('stats').innerHTML=`<div class="card"><b>${state.detected.length} / ${state.clients.length}</b><span class="muted">配置或命令已检测客户端</span></div><div class="card"><b class="ok">${t.installed}</b><span class="muted">盘点扫描匹配已装</span></div><div class="card"><b class="warn">${t.seeded||0}</b><span class="muted">种子清单标注已装（待复核）</span></div><div class="card"><b class="warn">${t.missing}</b><span class="muted">缺失（仅检测到的客户端）</span></div><div class="card"><b>${t.unknown}</b><span class="muted">未检测到，无法判断</span></div><div class="card"><b>${state.catalog_count}</b><span class="muted">可浏览推荐条目</span></div>`}
-function fillConfig(c){for(const k of ['search_endpoint','search_tool','fetch_tool','llm_backend','pi_command','dsh_template','codex_template','remote_endpoint','remote_model','dsh_profile'])$(k).value=c[k]||'';$('remote_api_key').value='';$('clearRemoteKey').checked=false}
-function renderTabs(){const tabs=$('clientTabs');tabs.innerHTML='';state.clients.forEach(c=>{const b=document.createElement('button');b.className='tab '+(currentClient===c.id?'':'secondary');b.textContent=c.name+(c.detected?'':' ·未检测');b.onclick=()=>{currentClient=c.id;renderClient()};tabs.appendChild(b)})}
+function showStats(){const t=state.download_state_counts||{};$('stats').innerHTML=`<div class="card"><b>${state.detected.length} / ${state.clients.length}</b><span class="muted">检测到客户端</span></div><div class="card"><b class="ok">${t.installed||0}</b><span class="muted">已安装（逐客户端）</span></div><div class="card"><b class="warn">${t.downloaded_not_installed||0}</b><span class="muted">已下载但未安装</span></div><div class="card"><b>${t.not_downloaded||0}</b><span class="muted">未下载</span></div><div class="card"><b>${t.unknown||0}</b><span class="muted">未知（证据不足）</span></div><div class="card"><b>${state.catalog_count}</b><span class="muted">可浏览推荐条目</span></div>`}
+function fillBatchTargets(){const el=$('batchTarget'),old=el.value;el.innerHTML='<option value="global">全局：所有适用且已检测客户端</option>'+state.clients.filter(c=>c.detected).map(c=>`<option value="client:${esc(c.id)}">仅 ${esc(c.name)}</option>`).join('');if(Array.from(el.options||[]).some(o=>o.value===old))el.value=old;else el.value='global'}
+function fillConfig(c){for(const k of ['search_endpoint','search_tool','fetch_tool','llm_backend','llm_model','llm_effort','pi_command','dsh_template','codex_template','remote_endpoint','remote_model','dsh_profile'])$(k).value=c[k]||'';$('remote_api_key').value='';$('search_api_key').value='';$('remote_api_key').placeholder=c.has_remote_api_key?'已保存；留空保留':'未设置';$('search_api_key').placeholder=c.has_search_api_key?'已保存；留空保留':'未设置';$('clearRemoteKey').checked=false;$('clearSearchKey').checked=false}
+function renderTabs(){const tabs=$('clientTabs');tabs.innerHTML='';const common=document.createElement('button');common.className='tab '+(currentClient==='global'?'active':'secondary');common.textContent='全局通用 · '+(state.global_recommendations||[]).length;common.onclick=()=>{currentClient='global';renderClient()};tabs.appendChild(common);state.clients.forEach(c=>{const b=document.createElement('button');b.className='tab '+(currentClient===c.id?'active':'secondary');b.textContent=c.name+(c.detected?'':' ·未检测');b.onclick=()=>{currentClient=c.id;renderClient()};tabs.appendChild(b)})}
 function installButton(client,kind){return `<button class="secondary" data-install="${client}" data-kind="${kind}">安装缺失的${KIND_LABEL[kind]}</button>`}
-function selectedItems(){return Array.from(document.querySelectorAll('.pick:checked')).map(x=>({client:x.dataset.client,kind:x.dataset.kind,id:x.dataset.id}))}
-function itemHtml(client,kind,item){const status=item.status==='installed'?'<span class="status ok">已装</span>':item.status==='seed-installed'?'<span class="status warn" title="种子清单注明已装，未由盘点器独立验证">列表标注已装 · 请复核</span>':item.status==='missing'?'<span class="status warn">缺失</span>':'<span class="status">未检测到</span>';return `<div class="item"><div class="itemtitle"><div class="selection">${item.status==='missing'?`<input class="pick" type="checkbox" data-id="${esc(item.id)}" data-client="${client}" data-kind="${kind}">`:''}<strong>${esc(item.name)}</strong>${status}</div><span class="score">${'★'.repeat(Math.max(0,Math.min(5,Number(item.score)||0)))} ${esc(item.score)}/5</span></div><div class="muted">${esc(item.details||'')}</div>${item.source_url?`<div><a href="${esc(item.source_url)}" target="_blank" rel="noreferrer">来源 / 项目页</a></div>`:''}${item.origin==='search'?'<span class="status">搜索新增</span>':''}</div>`}
-function renderClient(){if(!state)return;renderTabs();const c=state.clients.find(x=>x.id===currentClient);if(!c)return;const sections=Object.entries(c.recommendations).map(([kind,items])=>`<section class="section"><div class="bar"><h2>${KIND_LABEL[kind]}（${items.length}）</h2>${installButton(c.id,kind)}</div>${items.length?items.map(x=>itemHtml(c.id,kind,x)).join(''):'<p class="muted">本类暂无推荐。</p>'}</section>`).join('');$('clientView').innerHTML=`<section class="clientbox"><div class="bar"><h2>${esc(c.name)}</h2><span class="status ${c.detected?'ok':'warn'}">${c.detected?'已检测':'未检测到'}</span></div><p class="muted">${c.config_found?'发现配置目录/文件':c.binary_found?'仅在 PATH 中发现命令':'没有发现配置或可执行命令'}；盘点检测到 ${c.installed_count} 个本客户端已装项。${!c.detected?'当前缺失状态为“无法判断”，不会进入安装清单。':''}</p></section>${sections}`;document.querySelectorAll('[data-install]').forEach(b=>b.onclick=()=>makePlan([{client:b.dataset.install,kind:b.dataset.kind}]));document.querySelectorAll('.pick').forEach(x=>x.addEventListener('change',syncChosen));syncChosen()}
-function syncChosen(){const selected=selectedItems();$('selectedBtn').disabled=selected.length===0||busy;$('selectedBtn').textContent=selected.length?`安装所选项（${selected.length}）`:'安装所选项';if(selected.length)$('status').textContent=`已选择 ${selected.length} 项；先生成预览清单，再确认执行。`}
-async function refresh(){setBusy(true);setStatus('正在只读扫描客户端配置…');try{state=await api('/api/scan',{});currentClient=currentClient||state.detected[0]||'pi';showStats();fillConfig(state.config);renderClient();setStatus('查验完成；没有修改客户端配置。','ok');await refreshLogs()}catch(e){setStatus('查验失败：'+e.message,'bad')}finally{setBusy(false)}}
-async function makePlan(scopes,selected=null){setBusy(true);try{const d=await api('/api/plan',{scopes,selected});currentPlan=d.plan_id;planReady=d.items.length>0;$('planItems').innerHTML=d.items.length?d.items.map(x=>`<div class="item"><strong>${esc(x.client_name)} / ${esc(KIND_LABEL[x.kind])} / ${esc(x.name)}</strong> · ${x.automatic?'<span class="status warn">可自动执行</span>':'<span class="status">需手动安装</span>'}${x.source_url?`<div><a href="${esc(x.source_url)}" target="_blank" rel="noreferrer">项目来源</a></div>`:''}<pre>${x.automatic?esc(x.argv.join(' ')):'未找到可信的非交互安装器；不会运行任何命令。 '+esc(x.manual_hint||'请使用客户端内置市场或官方安装说明。')}</pre></div>`).join(''):'<p>没有已检测客户端的缺失项。</p>';$('planBox').classList.remove('hidden');$('riskAck').checked=false;$('confirmInstall').disabled=!planReady;setStatus(`预览清单：${d.items.length} 项，可自动 ${d.automatic_count}，需手动 ${d.manual_count}。`)}catch(e){setStatus('生成安装清单失败：'+e.message,'bad')}finally{setBusy(false)}}
-$('scanBtn').onclick=refresh;$('cfgToggle').onclick=()=>$('cfgBody').classList.toggle('hidden');$('selectedBtn').onclick=()=>{const selected=selectedItems();if(!selected.length)return;const scopes=[];selected.forEach(x=>{if(!scopes.some(s=>s.client===x.client&&s.kind===x.kind))scopes.push({client:x.client,kind:x.kind})});makePlan(scopes,selected)};$('globalBtn').onclick=()=>{if(!state)return;const scopes=[];state.clients.filter(c=>c.detected).forEach(c=>KINDS.forEach(k=>scopes.push({client:c.id,kind:k})));makePlan(scopes)};$('closePlan').onclick=()=>{$('planBox').classList.add('hidden');currentPlan=null;planReady=false;$('confirmInstall').disabled=true};$('confirmInstall').onclick=async()=>{if(!currentPlan)return;setBusy(true);try{const d=await api('/api/install',{plan_id:currentPlan,confirmed:true,risk_ack:$('riskAck').checked});currentPlan=null;planReady=false;$('planBox').classList.add('hidden');setStatus(`安装步骤完成：成功 ${d.results.filter(x=>x.status==='ok').length}，失败 ${d.results.filter(x=>x.status==='error').length}，需手动 ${d.results.filter(x=>x.status==='manual').length}。`);await refresh()}catch(e){setStatus('安装未执行：'+e.message,'bad')}finally{setBusy(false)}};
-$('saveCfg').onclick=async()=>{setBusy(true);try{const keys=['search_endpoint','search_tool','fetch_tool','llm_backend','pi_command','dsh_template','codex_template','remote_endpoint','remote_model','dsh_profile'];const body={};keys.forEach(k=>body[k]=$(k).value);if($('remote_api_key').value)body.remote_api_key=$('remote_api_key').value;body.clear_remote_api_key=$('clearRemoteKey').checked;const c=await api('/api/config',body);fillConfig(c);$('clearRemoteKey').checked=false;setStatus('配置已保存在本机私有目录；凭证未回显。','ok')}catch(e){setStatus('配置未保存：'+e.message,'bad')}finally{setBusy(false)}};
+function selectedItems(){return Array.from(document.querySelectorAll('.pick:checked')).map(x=>({client:x.dataset.client,kind:x.dataset.kind,id:x.dataset.id,name:x.dataset.name,global:x.dataset.global==='true'}))}
+function normName(s){return String(s||'').toLowerCase().replace(/^(npm:|git:)/,'').replace(/[^a-z0-9\u4e00-\u9fff]/g,'')}
+function resolveBatchSelection(picks,target,currentState){const selected=[],scopes=[];for(const pick of picks){let source;if(pick.global){source=(currentState.global_recommendations||[]).find(r=>r.kind===pick.kind&&normName(r.name)===normName(pick.name))}else{const c=currentState.clients.find(x=>x.id===pick.client);source=c&&c.recommendations[pick.kind].find(r=>r.id===pick.id)}if(!source)continue;let targets=target==='global'?(source.clients||[]):[target.slice(7)];targets=targets.filter(cid=>currentState.detected.includes(cid)&&(source.clients||[]).includes(cid));for(const cid of targets){const c=currentState.clients.find(x=>x.id===cid),rec=c&&c.recommendations[pick.kind].find(r=>normName(r.name)===normName(source.name));if(!rec)continue;const key=[cid,pick.kind,rec.id].join('|');if(selected.some(x=>x._key===key))continue;selected.push({client:cid,kind:pick.kind,id:rec.id,_key:key});if(!scopes.some(x=>x.client===cid&&x.kind===pick.kind))scopes.push({client:cid,kind:pick.kind})}}return {scopes,selected:selected.map(({_key,...x})=>x)}}
+function buildBatchPlan(){const result=resolveBatchSelection(selectedItems(),$('batchTarget').value,state);if(!result.selected.length){setStatus('所选条目在该安装目标上没有适用且已检测的客户端。','warn');return}makePlan(result.scopes,result.selected)}
+function downloadLabel(code){return ({installed:'已安装',downloaded_not_installed:'已下载但未安装',not_downloaded:'未下载',unknown:'未知'})[code]||'未知'}
+function itemHtml(client,kind,item,globalView=false){const tier=item.tier||'important',specificity=item.specificity||((item.clients||[]).length===1?'exclusive':'common'),clientStatuses=(item.client_statuses||[]).filter(x=>x.detected),downloadStates=globalView?clientStatuses.map(x=>x.download_state||'unknown'):[item.download_state||'unknown'];const stateText=globalView?clientStatuses.map(x=>`${esc(x.client_name)}：${downloadLabel(x.download_state)}`).join(' · '):downloadLabel(item.download_state);const targets=globalView?clientStatuses.filter(x=>x.id).map(x=>({client:x.client,id:x.id,name:x.client_name})):((item.clients||[]).filter(id=>state.detected.includes(id)).map(id=>{const c=state.clients.find(x=>x.id===id),rec=c&&c.recommendations[kind].find(r=>r.id===item.id||normName(r.name)===normName(item.name));return rec?{client:id,id:rec.id,name:c.name}:null}).filter(Boolean));const targetData=esc(JSON.stringify(targets));const options=`<option value="all">所有适用且已检测客户端</option>`+targets.map(t=>`<option value="${esc(t.client)}">仅 ${esc(t.name)}</option>`).join('');const targetControl=targets.length?`<div class="install-row"><select class="item-target" aria-label="选择安装目标">${options}</select><button class="secondary onePlan" data-kind="${kind}" data-targets="${targetData}">单项安装计划</button></div>`:'<div class="muted">没有适用且已检测的安装目标。</div>';const applicable=(item.clients||[]).map(id=>state.clients.find(c=>c.id===id)?.name||id).join('、');const searchText=[item.name,item.details||'',applicable,KIND_LABEL[kind]].join(' ').toLowerCase();const canPick=globalView?targets.length>0:state.detected.includes(client);const pick=canPick?`<input class="pick" type="checkbox" data-id="${esc(item.id)}" data-client="${esc(client)}" data-kind="${kind}" data-name="${esc(item.name)}" data-global="${globalView}">`:'';const stateClass=downloadStates.includes('installed')?'ok':downloadStates.includes('not_downloaded')||downloadStates.includes('downloaded_not_installed')?'warn':'';const summary=globalView?item.download_state_summary||{}:null;const stateSummary=globalView?`<div class="status-summary"><span>已安装 ${summary.installed||0}</span><span>已下载未安装 ${summary.downloaded_not_installed||0}</span><span>未下载 ${summary.not_downloaded||0}</span><span>未知 ${summary.unknown||0}</span></div>`:'';return `<article class="item rec-card" data-tier="${tier}" data-kind="${kind}" data-download="${downloadStates.join(',')}" data-search="${esc(searchText)}"><div class="itemtitle"><div class="selection">${pick}<strong>${esc(item.name)}</strong><span class="status ${stateClass}" title="${esc(globalView?'逐客户端状态':'本客户端状态')}">${stateText}</span></div><span class="score">${'★'.repeat(Math.max(0,Math.min(5,Number(item.score)||0)))} ${esc(item.score)}/5</span></div><div class="item-meta"><span class="status tier-${tier}">${tier==='required'?'必备':tier==='optional'?'可选':'重要'}</span><span class="status scope-${specificity}">${specificity==='exclusive'?'客户端专属':'通用共享'}</span><span class="status">${esc(KIND_LABEL[kind])}</span></div><div class="muted">适用客户端：${esc(applicable||'—')}${globalView?`<br>逐客户端状态：${stateText}`:`<br>本客户端状态：${stateText}`}</div>${stateSummary}<div class="summary">${esc(item.details||'')}</div>${item.source_url?`<div><a href="${esc(item.source_url)}" target="_blank" rel="noreferrer">来源 / 项目页</a></div>`:''}${item.origin==='search'?'<span class="status">搜索新增</span>':''}${targetControl}</article>`}
+function bindItemPlans(){document.querySelectorAll('.onePlan').forEach(b=>b.onclick=()=>{const targets=JSON.parse(b.dataset.targets||'[]'),select=b.parentElement.querySelector('.item-target'),choice=select.value,chosen=choice==='all'?targets:targets.filter(t=>t.client===choice);const selected=chosen.map(t=>({client:t.client,kind:b.dataset.kind,id:t.id}));if(!selected.length)return;makePlan(selected.map(x=>({client:x.client,kind:x.kind})),selected)});document.querySelectorAll('.pick').forEach(x=>x.addEventListener('change',syncChosen));syncChosen()}
+function applyFilters(){const search=($('filterSearch').value||'').trim().toLowerCase(),tier=$('tierFilter').value,kind=$('kindFilter').value,status=$('statusFilter').value;document.querySelectorAll('.rec-card').forEach(card=>{const states=(card.dataset.download||'').split(',');const visible=(!search||(card.dataset.search||'').includes(search))&&(tier==='all'||card.dataset.tier===tier)&&(kind==='all'||card.dataset.kind===kind)&&(status==='all'||states.includes(status));card.classList.toggle('filtered-out',!visible)});document.querySelectorAll('#clientView .section').forEach(sec=>sec.classList.toggle('filtered-out',!sec.querySelector('.rec-card:not(.filtered-out)')))}
+function renderGlobal(){const rows=state.global_recommendations||[],sections=KINDS.map(kind=>{const items=rows.filter(x=>x.kind===kind);return `<section class="section"><div class="bar"><h2>${KIND_LABEL[kind]} · ${items.length}</h2><span class="muted">共用条目；专属项目已排除</span></div>${items.length?items.map(x=>itemHtml('global',kind,x,true)).join(''):'<p class="muted">本类暂无通用推荐。</p>'}</section>`}).join('');$('clientView').innerHTML=`<section class="clientbox"><div class="bar"><h2>全局通用推荐</h2><span class="status scope-common">${rows.length} 项 · 不含客户端专属</span></div><p class="muted">按名称与类别去重。状态汇总仅统计实际检测到且适用的客户端；未知状态不会当作缺失。</p></section>${sections}`;bindItemPlans();applyFilters()}
+function renderClient(){if(!state)return;renderTabs();if(currentClient==='global'){renderGlobal();return}const c=state.clients.find(x=>x.id===currentClient);if(!c)return;const counts=c.download_state_counts||{},sections=Object.entries(c.recommendations).map(([kind,items])=>`<section class="section"><div class="bar"><h2>${KIND_LABEL[kind]} · ${items.length}</h2>${installButton(c.id,kind)}</div>${items.length?items.map(x=>itemHtml(c.id,kind,x)).join(''):'<p class="muted">本类暂无推荐。</p>'}</section>`).join('');$('clientView').innerHTML=`<section class="clientbox"><div class="bar"><h2>${esc(c.name)}</h2><span class="status ${c.detected?'ok':'warn'}">${c.detected?'已检测':'未检测到'}</span></div><p class="muted">${c.config_found?'发现配置目录/文件':c.binary_found?'仅在 PATH 中发现命令':'没有发现配置或可执行命令'}；盘点检测到 ${c.installed_count} 个本客户端已装项。${!c.detected?'未检测客户端均标为未知，不会当作缺失。':''}</p><div class="status-summary"><span>已安装 ${counts.installed||0}</span><span>已下载未安装 ${counts.downloaded_not_installed||0}</span><span>未下载 ${counts.not_downloaded||0}</span><span>未知 ${counts.unknown||0}</span></div></section>${sections}`;document.querySelectorAll('[data-install]').forEach(b=>b.onclick=()=>makePlan([{client:b.dataset.install,kind:b.dataset.kind}]));bindItemPlans();applyFilters()}
+function syncChosen(){const selected=selectedItems();$('selectedBtn').disabled=selected.length===0||busy;$('selectedBtn').textContent=selected.length?`批量安装所选（${selected.length}）`:'安装所选项';if(selected.length)$('status').textContent=`已选择 ${selected.length} 项；目标：${$('batchTarget').selectedOptions?.[0]?.textContent||'全局'}；先预览，再确认执行。`}
+async function refresh(){setBusy(true);setStatus('正在只读扫描客户端配置与本地包缓存…');try{state=await api('/api/scan',{});currentClient=currentClient||'global';showStats();fillBatchTargets();fillConfig(state.config);renderClient();setStatus('查验完成；没有修改客户端配置。','ok');await refreshLogs()}catch(e){setStatus('查验失败：'+e.message,'bad')}finally{setBusy(false)}}
+async function makePlan(scopes,selected=null){setBusy(true);try{const d=await api('/api/plan',{scopes,selected});currentPlan=d.plan_id;planReady=d.items.some(x=>!x.skip);const labels={not_downloaded:'未下载',downloaded_not_installed:'已下载但未安装',installed:'已安装',unknown:'未知'};$('planItems').innerHTML=d.items.length?d.items.map(x=>`<div class="item"><strong>${esc(x.client_name)} / ${esc(KIND_LABEL[x.kind])} / ${esc(x.name)}</strong><div class="item-meta"><span class="status">${esc(labels[x.download_state]||'未知')}</span>${x.skip?'<span class="status ok">跳过，不重复安装</span>':x.automatic?'<span class="status warn">可自动执行</span>':'<span class="status">需手动处理</span>'}</div>${x.source_url?`<div><a href="${esc(x.source_url)}" target="_blank" rel="noreferrer">项目来源</a></div>`:''}<div class="muted">${esc(x.download_note||'')}</div><pre>${x.automatic?esc(x.argv.join(' ')):x.skip?'不会运行命令。':('不会运行未经验证的命令。 '+esc(x.manual_hint||'请使用客户端内置市场或官方安装说明。'))}</pre></div>`).join(''):'<p>没有符合条件的项目。</p>';$('planBox').classList.remove('hidden');$('riskAck').checked=false;$('confirmInstall').disabled=!planReady;setStatus(`预览清单：${d.items.length} 项，可自动 ${d.automatic_count}，需手动 ${d.manual_count}，跳过 ${d.skipped_count||0}。`)}catch(e){setStatus('生成安装清单失败：'+e.message,'bad')}finally{setBusy(false)}}
+$('scanBtn').onclick=refresh;$('cfgToggle').onclick=()=>$('cfgBody').classList.toggle('hidden');$('selectedBtn').onclick=buildBatchPlan;$('globalBtn').onclick=()=>{if(!state)return;const scopes=[];state.clients.filter(c=>c.detected).forEach(c=>KINDS.forEach(k=>scopes.push({client:c.id,kind:k})));makePlan(scopes)};$('closePlan').onclick=()=>{$('planBox').classList.add('hidden');currentPlan=null;planReady=false;$('confirmInstall').disabled=true};$('confirmInstall').onclick=async()=>{if(!currentPlan)return;setBusy(true);try{const d=await api('/api/install',{plan_id:currentPlan,confirmed:true,risk_ack:$('riskAck').checked});currentPlan=null;planReady=false;$('planBox').classList.add('hidden');setStatus(`安装流程：成功 ${d.results.filter(x=>x.status==='ok').length}，失败 ${d.results.filter(x=>x.status==='error').length}，需手动 ${d.results.filter(x=>x.status==='manual').length}，跳过 ${d.results.filter(x=>x.status==='skipped').length}。`);await refresh()}catch(e){setStatus('安装未执行：'+e.message,'bad')}finally{setBusy(false)}};
+$('saveCfg').onclick=async()=>{setBusy(true);try{const keys=['search_endpoint','search_tool','fetch_tool','llm_backend','llm_model','llm_effort','pi_command','dsh_template','codex_template','remote_endpoint','remote_model','dsh_profile'];const body={};keys.forEach(k=>body[k]=$(k).value);if($('remote_api_key').value)body.remote_api_key=$('remote_api_key').value;if($('search_api_key').value)body.search_api_key=$('search_api_key').value;body.clear_remote_api_key=$('clearRemoteKey').checked;body.clear_search_api_key=$('clearSearchKey').checked;const c=await api('/api/config',body);fillConfig(c);setStatus('配置已保存在本机私有目录；凭证未回显。','ok')}catch(e){setStatus('配置未保存：'+e.message,'bad')}finally{setBusy(false)}};
 $('searchBtn').onclick=async()=>{if(!confirm('将按配置调用搜索 MCP 和 LLM，并把符合条件的新推荐保存在本机。继续？'))return;setBusy(true);setStatus('正在进行用户触发的搜索与更新；无自动重试…');try{const d=await api('/api/search',{});setStatus(`更新完成：新增 ${d.count} 项；未凑数。`,'ok');currentClient=currentClient||'pi';await refresh()}catch(e){setStatus('搜索/更新失败：'+e.message,'bad');await refreshLogs()}finally{setBusy(false)}};
 async function refreshLogs(){try{const d=await api('/api/logs');$('logView').innerHTML=d.logs.length?d.logs.map(x=>`<div class="logrow"><strong>${esc(x.timestamp)} · ${esc(x.event)}</strong><div>${esc(x.client||'')} ${esc(x.item||'')} ${esc(x.message||'')}</div>${x.exit_code!==undefined?`<span class="muted">exit ${esc(x.exit_code)}</span>`:''}</div>`).join(''):'<p class="muted">暂无日志。</p>'}catch(e){$('logView').textContent='读取日志失败：'+e.message}}
 $('logsBtn').onclick=refreshLogs;$('repairBtn').onclick=async()=>{if(!confirm('将把最近安装错误的脱敏摘要交给已配置 LLM。LLM 只能选择手动建议或重试同一条安全命令一次；继续？'))return;setBusy(true);$('repairView').textContent='正在诊断…';try{const d=await api('/api/repair',{});$('repairView').textContent=d.message+(d.result?' · '+d.result:'');setStatus('修复流程结束：'+d.status,d.status==='ok'?'ok':'warn');await refreshLogs()}catch(e){$('repairView').textContent=e.message;setStatus('修复失败：'+e.message,'bad')}finally{setBusy(false)}};
+['filterSearch','tierFilter','kindFilter','statusFilter'].forEach(id=>{const el=$(id);el.addEventListener(id==='filterSearch'?'input':'change',applyFilters)});
 refresh();
 </script></body></html>'''
 
@@ -1302,10 +1556,136 @@ def self_test():
     # Fast no-network checks for parser, IDs, endpoint policy, and seven-day retention.
     import tempfile
     from types import SimpleNamespace
+    from unittest.mock import patch
     rows = parse_catalog()
     assert rows and all(r["kind"] in KINDS and r["score"] in range(1, 6) for r in rows)
+    assert all(r["tier"] == tier_for_score(r["score"]) for r in rows)
     assert all(set(r["clients"]) <= set(CLIENT_IDS) for r in rows)
+    assert [tier_for_score(x) for x in (5, 4, 3, 2, 1)] == ["required", "important", "important", "optional", "optional"]
+    assert specificity_for_clients(["pi"]) == {"specificity": "exclusive", "specific_client": "pi"}
+    assert specificity_for_clients(["pi", "codex"])["specificity"] == "common"
     assert set(KIND_LABEL) == set(KINDS) and "__KIND_LABELS__" in HTML_PAGE
+    for label in ("全局通用", "必备", "重要", "可选", "客户端专属", "通用共享",
+                  "filterSearch", "tierFilter", "kindFilter", "statusFilter", "批量安装目标",
+                  "未下载", "已下载但未安装", "已安装", "留空继承"):
+        assert label in HTML_PAGE, label
+    assert tier_label("required") == "必备" and tier_label("important") == "重要" and tier_label("optional") == "可选"
+    shared = {"id": "shared", "name": "Shared tool", "kind": "plugin", "clients": ["pi", "codex"],
+              "score": 5, "tier": "required", "status": "missing", "download_state": "downloaded_not_installed",
+              "install_hint": "pi install npm:shared-tool",
+              "source_url": "https://example.test/shared", "details": "A shared entry"}
+    exclusive = {**shared, "id": "exclusive", "name": "Pi-only", "clients": ["pi"]}
+    duplicate = {**shared, "id": "shared-duplicate", "score": 4, "details": "duplicate presentation"}
+    fixture_clients = [
+        {"id": "pi", "recommendations": {"plugin": [{**shared}], "mcp": [], "skill": [], "other": []}},
+        {"id": "codex", "recommendations": {"plugin": [{**shared, "download_state": "installed"}], "mcp": [], "skill": [], "other": []}},
+    ]
+    common_rows = global_recommendations(fixture_clients, [shared, duplicate, exclusive], ["pi", "codex"])
+    assert len(common_rows) == 1 and common_rows[0]["name"] == "Shared tool"
+    assert common_rows[0]["status_summary"]["missing"] == 2
+    assert common_rows[0]["download_state_summary"]["downloaded_not_installed"] == 1
+    assert common_rows[0]["download_state_summary"]["installed"] == 1
+    assert {x["client"]: x["download_state"] for x in common_rows[0]["client_statuses"]} == {
+        "pi": "downloaded_not_installed", "codex": "installed"}
+    assert common_rows[0]["specificity"] == "common"
+
+    with tempfile.TemporaryDirectory(dir=str(APP_DIR)) as temp_root:
+        root = Path(temp_root)
+        app = Recommender(home=root / "home", data_dir=root / "private")
+        fake_inventory = {"pi": lambda home: [{"name": "pi-web-access", "kind": "plugin"}]}
+        with patch.object(inventory, "detect_clients", return_value=({"pi": True}, {})), \
+             patch.object(inventory, "dedupe_within_client", side_effect=lambda entries: entries), \
+             patch.dict(inventory.COLLECTORS, fake_inventory), \
+             patch.object(app, "npm_cache_lookup", side_effect=lambda packages: {
+                 package: package == "pi-mcp-adapter" for package in packages}):
+            scan_state = app.scan()
+        pi_rows = {normalize_name(r["name"]): r for group in
+                   scan_state["clients"][CLIENT_IDS.index("pi")]["recommendations"].values() for r in group}
+        assert pi_rows["piwebaccess"]["download_state"] == "installed"
+        assert pi_rows["pimcpadapter"]["download_state"] == "downloaded_not_installed"
+        assert pi_rows["pimcpextension"]["download_state"] == "not_downloaded"
+        assert scan_state["download_state_counts"]["installed"] >= 1
+        assert scan_state["download_state_counts"]["downloaded_not_installed"] >= 1
+        assert scan_state["download_state_counts"]["not_downloaded"] >= 1
+        assert scan_state["clients"][CLIENT_IDS.index("codex")]["download_state_counts"]["unknown"] > 0
+        with patch("shutil.which", return_value="/usr/bin/npm"), patch(
+                "subprocess.run", return_value=SimpleNamespace(returncode=0,
+                    stdout="make-fetch-happen:request-cache:https://registry.npmjs.org/shared-tool\n")):
+            assert app.npm_cache_contains("shared-tool") is False  # Metadata is not a package tarball.
+        with patch("shutil.which", return_value="/usr/bin/npm"), patch(
+                "subprocess.run", return_value=SimpleNamespace(returncode=0,
+                    stdout="make-fetch-happen:request-cache:https://registry.npmjs.org/shared-tool/-/shared-tool-1.2.3.tgz\n")):
+            assert app.npm_cache_contains("shared-tool") is True
+        secret = "offline-test-search-key-do-not-leak"
+        saved = app.save_config({"search_api_key": secret})
+        assert secret not in json.dumps(saved, ensure_ascii=False)
+        assert secret not in json.dumps(app.safe_config(), ensure_ascii=False)
+        app.save_config({"search_api_key": ""})
+        assert app.config["search_api_key"] == secret
+        posted = {}
+        response = SimpleNamespace(status_code=200, headers={}, text='{"jsonrpc":"2.0","result":{"ok":true}}')
+        fake_requests = SimpleNamespace(post=lambda url, **kwargs: (posted.update({"url": url, **kwargs}) or response))
+        with patch.dict(sys.modules, {"requests": fake_requests}):
+            mcp_result, _ = app.mcp_request({"jsonrpc": "2.0", "id": 9, "method": "initialize"})
+        assert mcp_result["result"]["ok"] and posted["headers"]["Authorization"] == "Bearer " + secret
+        assert secret not in json.dumps(app.safe_config(), ensure_ascii=False)
+        app.save_config({"clear_search_api_key": True})
+        assert app.config["search_api_key"] == "" and not app.safe_config()["has_search_api_key"]
+        posted.clear()
+        with patch.dict(sys.modules, {"requests": fake_requests}):
+            app.mcp_request({"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
+        assert "Authorization" not in posted["headers"]
+        app.log("offline_test", message="no credential data")
+        assert secret not in app.log_path.read_text(encoding="utf-8")
+
+        prompt = "hello; keep as one argv value"
+        app.config.update(llm_backend="pi", llm_model="provider/model-a", llm_effort="high")
+        pi_args = app.llm_argv(prompt)
+        assert pi_args == ["pi", "--model", "provider/model-a", "--thinking", "high", "-p", "--", prompt]
+        app.config.update(llm_model="", llm_effort="")
+        assert app.llm_argv(prompt) == ["pi", "-p", "--", prompt]
+        app.config.update(llm_backend="codex", codex_template="codex exec {prompt}",
+                          llm_model="gpt-test", llm_effort="medium")
+        codex_args = app.llm_argv(prompt)
+        assert codex_args == ["codex", "exec", "--model", "gpt-test", "-c",
+                              "model_reasoning_effort=medium", prompt]
+        app.config.update(llm_backend="dsh", dsh_template="dsh --profile headless {model} {effort} {prompt}")
+        assert app.llm_argv(prompt) == ["dsh", "--profile", "headless", "gpt-test", "medium", prompt]
+        app.config.update(llm_model="", llm_effort="", dsh_template="dsh --profile headless {prompt}")
+        assert app.llm_argv(prompt) == ["dsh", "--profile", "headless", prompt]
+
+        planned_rec_pi = {**shared, "id": "pi-shared", "status": "missing"}
+        planned_rec_codex = {**shared, "id": "codex-shared", "status": "missing"}
+        plan_clients = []
+        for cid, rec in (("pi", planned_rec_pi), ("codex", planned_rec_codex)):
+            plan_clients.append({"id": cid, "recommendations": {"plugin": [rec], "mcp": [], "skill": [], "other": []}})
+        plan_state = {"clients": plan_clients, "detected": ["pi", "codex"], "totals": {}}
+        app.scan = lambda: plan_state
+        app.npm_cache_contains = lambda package: False
+        single = app.build_plan([{"client": "pi", "kind": "plugin"}],
+                                [{"client": "pi", "kind": "plugin", "id": "pi-shared"}])
+        assert len(single["items"]) == 1 and single["items"][0]["download_state"] == "not_downloaded"
+        assert single["items"][0]["automatic"]
+        global_plan = app.build_plan([{"client": c, "kind": "plugin"} for c in ("pi", "codex")],
+                                     [{"client": "pi", "kind": "plugin", "id": "pi-shared"},
+                                      {"client": "codex", "kind": "plugin", "id": "codex-shared"}])
+        assert len(global_plan["items"]) == 2
+        client_plan = app.build_plan([{"client": "pi", "kind": "plugin"}])
+        assert len(client_plan["items"]) == 1 and client_plan["items"][0]["client"] == "pi"
+        app.npm_cache_contains = lambda package: True
+        cached_plan = app.build_plan([{"client": "pi", "kind": "plugin"}],
+                                     [{"client": "pi", "kind": "plugin", "id": "pi-shared"}])
+        assert cached_plan["items"][0]["download_state"] == "downloaded_not_installed"
+        assert "仍可能联网" in cached_plan["items"][0]["download_note"]
+        installed_rec = {**planned_rec_pi, "status": "installed"}
+        plan_state["clients"][0]["recommendations"]["plugin"] = [installed_rec]
+        installed_plan = app.build_plan([{"client": "pi", "kind": "plugin"}],
+                                        [{"client": "pi", "kind": "plugin", "id": "pi-shared"}])
+        assert installed_plan["items"][0]["download_state"] == "installed" and installed_plan["items"][0]["skip"]
+        skipped = app.execute_plan(installed_plan["plan_id"], True, True)
+        assert skipped[0]["status"] == "skipped"
+        assert app.download_state(shared, "pi", "unknown", {})[0] == "unknown"
+
     assert parse_mcp_response('{"jsonrpc":"2.0","result":{"ok":true}}')["result"]["ok"]
     assert parse_mcp_response('event: message\ndata: {"jsonrpc":"2.0","result":{"ok":true}}\n\n')["result"]["ok"]
     assert build_tool_args({"properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}}, query="q")["limit"] == 5
@@ -1335,19 +1715,31 @@ def self_test():
         harness = r'''const vm=require("node:vm");
 const source=require("node:fs").readFileSync(0,"utf8");
 const elements=new Map();
-function element(){return {innerHTML:"",textContent:"",className:"",disabled:false,value:"",onclick:null,classList:{toggle(){},add(){},remove(){}},appendChild(){},addEventListener(){}}}
+function element(){return {innerHTML:"",textContent:"",className:"",disabled:false,value:"all",dataset:{},onclick:null,classList:{toggle(){},add(){},remove(){}},appendChild(){},addEventListener(){}}}
 const document={getElementById(id){if(!elements.has(id))elements.set(id,element());return elements.get(id)},createElement(){return element()},querySelectorAll(){return []}};
 const context={document,fetch(){throw Error("unexpected network request")},confirm(){return true},console};
-vm.runInNewContext(source+String.fromCharCode(10)+"globalThis.__test={renderClient};",context);
-context.fixture={detected:["pi"],clients:[{id:"pi",name:"Pi",detected:true,config_found:true,binary_found:false,installed_count:0,recommendations:{plugin:[],mcp:[],other:[],skill:[]}}]};
-vm.runInNewContext("state=fixture;currentClient='pi';renderClient();",context);
-const html=elements.get("clientView").innerHTML;
-for(const label of ["插件","MCP 工具","其它","skill"])if(!html.includes(label))throw Error("missing rendered label: "+label);
+vm.runInNewContext(source+String.fromCharCode(10)+"globalThis.__test={renderClient,resolveBatchSelection};",context);
+const sharedPi={id:"shared-pi",name:"Shared tool",kind:"plugin",clients:["pi","codex"],score:5,tier:"required",specificity:"common",status:"missing",download_state:"downloaded_not_installed",details:"shared fixture",source_url:""};
+const sharedCodex={...sharedPi,id:"shared-codex",download_state:"installed"};
+const exclusive={id:"pi-only",name:"Exclusive tool",kind:"plugin",clients:["pi"],score:3,tier:"important",specificity:"exclusive",status:"missing",download_state:"not_downloaded",details:"private fixture",source_url:""};
+context.fixture={detected:["pi","codex"],global_recommendations:[{...sharedPi,client_statuses:[{client:"pi",client_name:"Pi",detected:true,id:"shared-pi",status:"missing",download_state:"downloaded_not_installed"},{client:"codex",client_name:"Codex",detected:true,id:"shared-codex",status:"installed",download_state:"installed"}],status_summary:{installed:1,missing:1,unknown:0,"seed-installed":0},download_state_summary:{installed:1,downloaded_not_installed:1,not_downloaded:0,unknown:0}}],clients:[{id:"pi",name:"Pi",detected:true,config_found:true,binary_found:false,installed_count:0,download_state_counts:{installed:0,downloaded_not_installed:1,not_downloaded:1,unknown:0},recommendations:{plugin:[sharedPi,exclusive],mcp:[],other:[],skill:[]}},{id:"codex",name:"Codex",detected:true,config_found:true,binary_found:false,installed_count:1,download_state_counts:{installed:1,downloaded_not_installed:0,not_downloaded:0,unknown:0},recommendations:{plugin:[sharedCodex],mcp:[],other:[],skill:[]}}]};
+vm.runInNewContext("state=fixture;currentClient='global';renderClient();",context);
+const globalHtml=elements.get("clientView").innerHTML;
+if(!globalHtml.includes("Shared tool")||globalHtml.includes("Exclusive tool")||!globalHtml.includes("通用共享")||!globalHtml.includes("单项安装计划")||!globalHtml.includes("Pi：已下载但未安装")||!globalHtml.includes("Codex：已安装"))throw Error("global view or per-client state missing");
+vm.runInNewContext("currentClient='pi';renderClient();",context);
+const clientHtml=elements.get("clientView").innerHTML;
+if(!clientHtml.includes("Exclusive tool")||!clientHtml.includes("客户端专属")||!clientHtml.includes("通用共享")||!clientHtml.includes("本客户端状态：已下载但未安装")||!clientHtml.includes("本客户端状态：未下载"))throw Error("client specificity/status labels missing");
+const all=context.__test.resolveBatchSelection([{global:true,kind:"plugin",name:"Shared tool"},{global:false,client:"pi",kind:"plugin",id:"pi-only",name:"Exclusive tool"}],"global",context.fixture);
+const one=context.__test.resolveBatchSelection([{global:true,kind:"plugin",name:"Shared tool"},{global:false,client:"pi",kind:"plugin",id:"pi-only",name:"Exclusive tool"}],"client:pi",context.fixture);
+const crossClient=context.__test.resolveBatchSelection([{global:false,client:"pi",kind:"plugin",id:"shared-pi",name:"Shared tool"}],"client:codex",context.fixture);
+if(all.selected.length!==3||one.selected.length!==2||one.selected.some(x=>x.client!=="pi")||crossClient.selected.length!==1||crossClient.selected[0].client!=="codex")throw Error("batch global/single-client target resolution failed");
+for(const label of ["插件","MCP 工具","其它","skill"])if(!clientHtml.includes(label))throw Error("missing rendered category: "+label);
 '''
         result = subprocess.run([node, "-e", harness], input=ui_script, text=True,
                                 capture_output=True, timeout=15, check=False)
         assert result.returncode == 0, result.stderr or result.stdout
-        print("UI_RUNTIME_OK labels=%d" % len(KIND_LABEL))
+        print("UI_RUNTIME_OK cases=4 categories=%d" % len(KIND_LABEL))
+    print("FEATURE_TESTS_OK groups=5 coverage=tier_global,mcp_auth,llm_argv,per_client_tri_state,batch_targets,plan_states")
     print("SELF_TEST_OK rows=%d" % len(rows))
 
 
