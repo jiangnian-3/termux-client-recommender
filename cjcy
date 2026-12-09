@@ -1,0 +1,12 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# cjcy - start Termux client recommender
+DIR="$HOME/jccj"
+PORT=8765
+if curl -s -o /dev/null "http://127.0.0.1:$PORT/"; then
+  echo "already running: http://127.0.0.1:$PORT"
+  exit 0
+fi
+cd "$DIR" || exit 1
+setsid nohup python3 recommender.py > server.log 2>&1 < /dev/null &
+sleep 2
+echo "started: http://127.0.0.1:$PORT"
